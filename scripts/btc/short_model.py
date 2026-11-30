@@ -3,7 +3,8 @@
 """BTC 短線模型（試做，不上線）。
 
 每天只做一次程式檢查，不靠語言模型重寫分析。
-初始劇本取自 2026-11-17 已確認結論：主區間 60,000–67,000。
+初始劇本取自 2026-11-30 R93 重畫：主區間 57,300–64,603，57,800 是跌破位回踩，55,130 是更深的錨。
+（11/17 的 60,000–67,000 已在 11/21 失守作廢。）
 未結構脫離時沿用同一套劇本，只更新現價與距觸發價距離。
 結構脫離時才重算主區間與劇本，並寫出脫離原因。
 
@@ -56,29 +57,42 @@ SWING_LEFT = 5
 SWING_RIGHT = 5
 
 # 2026-11-17 已確認結論（再修正段）。初始狀態直接採用，不用程式重估。
-INIT_RANGE_LOW = 60000.0
-INIT_RANGE_HIGH = 67000.0
-INIT_UPPER_REFS = [67292.0, 67568.0]  # 11/14 停頓／11/13（週五）低點
-INIT_VAL = 61800.0  # 價值區下沿（已確認數字，非正式 70% VA 重算）
-INIT_FIB_0886 = 61174.0  # 上一波完整主升 57,800→87,396 的 0.886
-INIT_FIB_0786 = 64134.0  # 同一段 0.786
-INIT_STOP = 57800.0  # 最終停損／錨定低點（7/1 低點）
-INIT_STAND_FIRM = [67000.0, 67500.0]
-INIT_RALLY_LOW = 57800.2
-INIT_RALLY_HIGH = 87395.7
-INIT_RECOMPUTE_BAR = "2026-11-16"  # 11/17 結論成立時最後一根已收完日線（台北日期）
+INIT_RANGE_LOW = 57300.0     # R93：反彈起漲的當週低 57,300.38
+INIT_RANGE_HIGH = 64603.0    # R93：這段自然反彈的清楚高點 64,603.12
+INIT_RALLY_LOW = 57300.38
+INIT_RALLY_HIGH = 64603.12
+INIT_UPPER_REFS = [64603.12]
+INIT_PULLBACK = 57800.0      # R93：跌破位回踩觀察線（不再是「跌破就全部停」）
+INIT_DEEP_ANCHOR = 55130.0   # R93／R70：年線低點，只當更深的錨，不當已確認的鐵底
+INIT_MID = [round(INIT_RALLY_LOW + 0.382 * (INIT_RALLY_HIGH - INIT_RALLY_LOW)),
+            round(INIT_RALLY_LOW + 0.618 * (INIT_RALLY_HIGH - INIT_RALLY_LOW))]  # 60,090／61,813：中段不開新單
+R93_EDGE_FRAC = 0.10         # 分批／減倉觸發帶＝區間寬度 × 10%（Manager 11/30 23:16：只算回踩線到下沿這一帶）
+INIT_VAL = float(max(INIT_PULLBACK, round(INIT_RANGE_LOW + R93_EDGE_FRAC * (INIT_RANGE_HIGH - INIT_RANGE_LOW))))
+# 下沿分批觸發上緣＝max(回踩線, 下沿 + 寬度 × 10%)＝58,030；上沿減倉觸發下緣＝上沿 − 寬度 × 10%＝63,873
+INIT_FIB_0786 = float(INIT_MID[1])  # 欄位沿用：反彈先減的位置（0.618）
+INIT_FIB_0886 = None
+INIT_STOP = INIT_DEEP_ANCHOR     # 日線收破更深的錨才作廢重畫
+INIT_STAND_FIRM = [INIT_RANGE_HIGH, INIT_RANGE_HIGH + 500.0]
+R93_BREAK_CONFIRM = 2        # 四小時實體收破：連續 2 根已收 4h 收盤在線下、現價也還在線下＝站不回來
+R93_RECLAIM_LOOK = 6         # 最近 6 根 4h 內收破過又站回＝插針
+R94_MIN_DAYS = 10            # R94「震盪很久」的暫定下限：框成立後至少 10 根已收日線（待 Manager 確認）
+R95_RALLY_PCT = 0.03         # R95：近兩天 4h 低點起漲 3% 以上才檢查是不是休市反彈
+R95_PUMP_PCT = 0.025         # R95：單根 4h 漲 2.5% 以上且實體是前 30 根中位數 2 倍以上＝消息急拉的代理
+INIT_RECOMPUTE_BAR = "2026-11-26"  # R93 盒子在 11/26 重畫，框成立日（台北日期）
 
 # 規則庫同步點（2026-11-23：R79–R92 與既有規則補丁）。每次執行都比對 rules.md 的 hash，
 # 不一致就在 log、狀態行、state 與 short_model_internal.json 標「規則庫已更新，待同步」，不默默跳過。
 # 這些內部標記不進 levels.json、short_model.json（網站、發布程式會讀）。
 RULES_FILE = Path(os.environ.get("BTC_RULES_FILE") or "/workspace/wallstreet-skill/kb/rules.md")
-RULES_REVISION = "2026-11-23/R92"
-RULES_SHA256 = "2be86ca8a1ce1eca75f0baaddad6aa29c37a9c32cb87da7f21f5f41363968fc9"
-RULES_MTIME = "2026-11-23 21:44"
+RULES_REVISION = "2026-11-30/R99"
+RULES_SHA256 = "d525ae253a70fcf058e08e4fb544fa4c6b664cf22eb4f6d3e91fa3f0e1c49914"
+RULES_MTIME = "2026-11-30 23:00"
 RULES_STALE_TEXT = "規則庫已更新，待同步"
-RULES_APPLIED = ["R03", "R25", "R79", "R80", "R81", "R87", "R88", "R89", "R90", "R92"]
+RULES_APPLIED = ["R03", "R25", "R79", "R80", "R81", "R87", "R88", "R89", "R90", "R92",
+                 "R93", "R94", "R95", "R96", "R97"]
 RULES_NOT_APPLIED = {"R82": "執行紀律", "R83": "執行紀律", "R84": "不是 BTC", "R86": "不是 BTC",
-                     "R85": "中長線", "R91": "中長線", "待確認": "報告第 5 節 11 項不編碼"}
+                     "R85": "中長線", "R91": "中長線", "R05": "中長線", "R70": "中長線",
+                     "R98": "黃金", "R99": "不是 BTC", "待確認": "11/30 報告第 5 節 4 項只用暫定值"}
 REGIME_ER_LEN = 10       # R90：近 10 根日線的效率比，先分震盪或趨勢
 REGIME_ER_TREND = 0.30   # 效率比 >= 0.30 算趨勢，以下算震盪
 RSI_LEN, BOLL_LEN, BOLL_K = 14, 20, 2.0  # R90：預設參數，不擬合
@@ -97,7 +111,7 @@ RANGE_MIN_ATR = 1.0      # 重算後主區間最小寬度 W＝max(1.0 × 日線 
 RANGE_MIN_PCT = 0.03
 ATR_LEN = 14
 NEAR_FRAC = 0.30         # 「靠近下沿／上沿」門檻＝區間寬度 × 30%；上沿另以 NEAR_UPPER 為上限
-LEGACY_LEVELS = [INIT_FIB_0886, INIT_VAL, INIT_FIB_0786, INIT_RANGE_HIGH]  # 11/17 那套的已知價位
+LEGACY_LEVELS = [INIT_VAL, INIT_FIB_0786, INIT_RANGE_HIGH, INIT_STAND_FIRM[1]]  # R93 盒子的已知價位（不再用失守的 60,000 那套）
 
 BINANCE_SPOT = "https://api.binance.com/api/v3"
 def _lic(key, env):
@@ -439,117 +453,61 @@ def ma120_view(rows: list[dict]) -> dict:
 # 初始劇本（11/17 已確認結論）
 # ---------------------------------------------------------------------------
 def init_scenarios() -> list[dict]:
+    """R93 盒子的劇本：中段不開新單；回踩線與下沿才分批；四小時實體收破站不回來才把風險打開到更深的錨。"""
+    lo, hi, pb, deep = INIT_RANGE_LOW, INIT_RANGE_HIGH, INIT_PULLBACK, INIT_DEEP_ANCHOR
+    m0, m1 = float(INIT_MID[0]), float(INIT_MID[1])
     return [
-        {
-            "id": "mid_wait",
-            "name": "區間中段觀望",
-            "status": "active",
-            "trigger": {"kind": "in_zone", "low": INIT_VAL, "high": INIT_RANGE_HIGH - NEAR_UPPER,
-                        "note": "現價在主區間中段"},
-            "entry": "不開新單",
-            "stop": None,
-            "targets": [],
-            "invalidation": {"kind": "leave_mid", "levels": [INIT_VAL, INIT_RANGE_HIGH],
-                             "note": "進入下沿分批區或上沿減倉區，或收盤脫離主區間"},
-            "text": {
-                "觸發": "現價位於主區間中段",
-                "進場": "不開新單，等待靠近下沿或上沿",
-                "停損": "—",
-                "目標": "—",
-                "失效": "價格進入 61,800 以下分批區、靠近 67,000，或收盤脫離 60,000–67,000",
-            },
-        },
-        {
-            "id": "scale_in_low",
-            "name": "下沿分批多",
-            "status": "pending",
-            "trigger": {"kind": "close_or_low_at_or_below", "levels": [INIT_VAL, INIT_FIB_0886, INIT_RANGE_LOW],
-                        "zone_low": INIT_RANGE_LOW, "zone_high": INIT_VAL,
-                        "note": "靠近 61,800／61,174／60,000"},
-            "entry": "分批現貨或小倉多（因 MA120 門檻，不准重倉合約多）",
-            "stop": INIT_STOP,
-            "targets": [INIT_FIB_0786, INIT_RANGE_HIGH],
-            "invalidation": {"kind": "close_below", "level": INIT_STOP, "tf": ["1d"],
-                             "note": "日線收盤跌破 57,800"},
-            "text": {
-                "觸發": "靠近 61,800／61,174／60,000",
-                "進場": "分批現貨或小倉多",
-                "停損": "57,800",
-                "目標": "先看最近密集區 64,134，再看 67,000，不看太遠",
-                "失效": "已收完日線收盤跌破 57,800",
-            },
-        },
-        {
-            "id": "reduce_high",
-            "name": "上沿減倉",
-            "status": "pending",
-            "trigger": {"kind": "close_or_high_at_or_above", "levels": [INIT_RANGE_HIGH],
-                        "zone_low": INIT_RANGE_HIGH - NEAR_UPPER, "zone_high": INIT_RANGE_HIGH,
-                        "note": "靠近 67,000"},
-            "entry": "減倉或賣，不在中段追多",
-            "stop": None,
-            "targets": [],
-            "invalidation": {"kind": "stand_firm", "zone": INIT_STAND_FIRM,
-                             "note": "突破並站穩 67,000–67,500"},
-            "text": {
-                "觸發": "靠近 67,000",
-                "進場": "減倉或賣",
-                "停損": "—",
-                "目標": "—",
-                "失效": "突破並站穩 67,000–67,500，改看轉強劇本",
-            },
-        },
-        {
-            "id": "stand_firm_long",
-            "name": "站穩上沿確認轉強",
-            "status": "pending",
-            "trigger": {"kind": "stand_firm", "zone": INIT_STAND_FIRM,
-                        "note": "突破並站穩 67,000–67,500 才確認轉強，不用中段小高點"},
-            "entry": "在突破框上方整理、實體不跌回才做多；MA120 未走平則只做小倉",
-            "stop": "實體跌回框內（67,000 下）",
-            "targets": ["最近壓力／密集區，不看太遠"],
-            "invalidation": {"kind": "close_below", "level": INIT_RANGE_HIGH, "tf": ["1d"],
-                             "note": "日線收盤跌回 67,000 下方"},
-            "text": {
-                "觸發": "突破並站穩 67,000–67,500",
-                "進場": "框上方整理、實體不跌回才做多；只做小倉",
-                "停損": "實體跌回框內",
-                "目標": "最近壓力／密集區，不看太遠",
-                "失效": "實體跌回 67,000 下方；若跌回可等反抽上沿做空，目標只看最近密集區",
-            },
-        },
-        {
-            "id": "range_break_short",
-            "name": "區間破位或上沿回抽失敗",
-            "status": "pending",
-            "trigger": {"kind": "failed_retest_or_breakdown",
-                        "levels": [INIT_RANGE_HIGH, INIT_RANGE_LOW],
-                        "note": "只做長時間區間的破位或回抽失敗，不追單根 K 跌破，不在前低追空"},
-            "entry": "等回抽失敗再空，不追單根、不在前低追空",
-            "stop": "結構內（回抽高點外）",
-            "targets": ["最近密集區，不直接看 57,800"],
-            "invalidation": {"kind": "close_back_inside", "level": INIT_RANGE_LOW, "or_level": INIT_RANGE_HIGH,
-                             "tf": ["1d", "4h"]},
-            "text": {
-                "觸發": "主區間破位後的回抽失敗，或靠近 67,000 回抽站不穩",
-                "進場": "等回抽失敗再空，不追單根 K 跌破，不在前低追空",
-                "停損": "結構內，回抽高點外",
-                "目標": "最近密集區",
-                "失效": "日線收盤重新站回區間",
-            },
-        },
+        {"id": "mid_wait", "name": "區間中段觀望", "status": "active",
+         "trigger": {"kind": "in_zone", "low": m0, "high": m1, "note": "現價在中段（0.382–0.618）"},
+         "entry": "不開新單，維持觀望（R27／R96）", "stop": None, "targets": [],
+         "invalidation": {"kind": "leave_mid", "levels": [m0, m1]},
+         "text": {"觸發": "現價在中段", "進場": "不開新單，維持觀望", "停損": "—", "目標": "—",
+                  "失效": f"跌到 {fmt_px(m0)} 下方或站到 {fmt_px(m1)} 上方"}},
+        {"id": "scale_in_low", "name": "回踩線與下沿分批多", "status": "pending",
+         "trigger": {"kind": "close_or_low_at_or_below", "levels": [pb, lo], "zone_low": lo, "zone_high": INIT_VAL},
+         "entry": "分批現貨或小倉多（MA120 門檻未過，不准重倉合約多）", "stop": "四小時實體收破下沿站不回來",
+         "targets": [m1, hi],
+         "invalidation": {"kind": "fourh_body_break", "levels": [pb, lo], "confirm_bars": R93_BREAK_CONFIRM,
+                          "note": "四小時實體收破回踩線或下沿且站不回來，風險打開到更深的錨"},
+         "text": {"觸發": f"靠近 {fmt_px(pb)}／{fmt_px(lo)}", "進場": "分批現貨或小倉多",
+                  "停損": "四小時實體收破、站不回來", "目標": f"先看 {fmt_px(m1)} 先減，再看 {fmt_px(hi)}",
+                  "失效": f"四小時實體收破站不回來，風險打開到 {fmt_px(deep)} 或以下"}},
+        {"id": "reduce_high", "name": "中段上緣先減、上沿減倉", "status": "pending",
+         "trigger": {"kind": "close_or_high_at_or_above", "levels": [m1, hi], "zone_low": m1, "zone_high": hi},
+         "entry": "反彈單先減，不追多（R94）", "stop": None, "targets": [],
+         "invalidation": {"kind": "stand_firm", "zone": INIT_STAND_FIRM},
+         "text": {"觸發": f"站到 {fmt_px(m1)} 上方或靠近 {fmt_px(hi)}", "進場": "減倉或賣", "停損": "—", "目標": "—",
+                  "失效": "突破並站穩確認帶，也只算反彈延續，不轉重倉多"}},
+        {"id": "stand_firm_long", "name": "站穩上沿", "status": "pending",
+         "trigger": {"kind": "stand_firm", "zone": INIT_STAND_FIRM},
+         "entry": "只做小倉；重倉要等 R94 四個條件都滿足", "stop": "實體跌回框內", "targets": ["最近壓力／密集區"],
+         "invalidation": {"kind": "close_below", "level": hi, "tf": ["1d"]},
+         "text": {"觸發": f"突破並站穩 {fmt_px(INIT_STAND_FIRM[0])}–{fmt_px(INIT_STAND_FIRM[1])}",
+                  "進場": "只做小倉，不轉重倉", "停損": "實體跌回框內", "目標": "最近壓力／密集區，不看太遠",
+                  "失效": f"實體跌回 {fmt_px(hi)} 下方"}},
+        {"id": "range_break_short", "name": "更深的錨被收破", "status": "pending",
+         "trigger": {"kind": "failed_retest_or_breakdown", "levels": [hi, deep]},
+         "entry": "等回抽失敗再空，不追單根、不在前低追空", "stop": "結構內", "targets": ["最近密集區"],
+         "invalidation": {"kind": "close_back_inside", "level": lo, "or_level": hi, "tf": ["1d", "4h"]},
+         "text": {"觸發": "日線收破更深的錨後回抽失敗", "進場": "等回抽失敗再空", "停損": "結構內，回抽高點外",
+                  "目標": "最近密集區", "失效": "日線收盤重新站回區間"}},
     ]
 
 
 def init_state() -> dict:
     return {
         "version": 1,
-        "origin": "2026-11-17 已確認結論",
+        "origin": "2026-11-30 R93 重畫",
         "main_range": {
+            "r93": True,
             "low": INIT_RANGE_LOW,
             "high": INIT_RANGE_HIGH,
             "upper_refs": INIT_UPPER_REFS,
-            "lower_supports": [INIT_VAL, INIT_FIB_0886, INIT_RANGE_LOW],
+            "lower_supports": [INIT_PULLBACK, INIT_RANGE_LOW],
+            "pullback": INIT_PULLBACK,
+            "deep_anchor": INIT_DEEP_ANCHOR,
+            "mid_zone": [float(INIT_MID[0]), float(INIT_MID[1])],
+            "edge_frac": R93_EDGE_FRAC,
             "val": INIT_VAL,
             "fib_0786": INIT_FIB_0786,
             "fib_0886": INIT_FIB_0886,
@@ -557,7 +515,7 @@ def init_state() -> dict:
             "stand_firm_zone": INIT_STAND_FIRM,
             "rally_low": INIT_RALLY_LOW,
             "rally_high": INIT_RALLY_HIGH,
-            "note": "上沿取急跌後第一個清楚停頓（67,292／67,568）再落到整數 67,000；下沿取整數關 60,000；63,905–65,696 只是中段小結構，不能取代主區間",
+            "note": "R93：舊 60,000–67,000 下沿失守作廢；上沿取自然反彈高點 64,603.12，下沿取當週低 57,300.38；57,800 是跌破位回踩；55,130 是年線低點，只當更深的錨；0.382–0.618 約 60,090–61,813 是中段",
         },
         "scenarios": init_scenarios(),
         "last_recompute_reason": None,
@@ -664,6 +622,7 @@ def known_levels(rng: dict, check: dict | None = None) -> list[float]:
     vals: set[float] = set()
     for x in ([rng.get("low"), rng.get("high")] + list(rng.get("stand_firm_zone") or [])
               + list(rng.get("lower_supports") or []) + list(rng.get("broken_zone") or [])
+              + list(rng.get("mid_zone") or [])
               + list((check or {}).get("overhead_levels") or [])):
         if x is not None:
             vals.add(float(round(float(x))))
@@ -753,7 +712,37 @@ def position_in_range(price: float, rng: dict) -> str:
         return "lower_zone"
     if price >= hi - upper_band(rng):
         return "upper_zone"
+    mz = rng.get("mid_zone")
+    if mz and price >= float(mz[1]):
+        return "upper_half"
     return "mid"
+
+
+def r93_break_view(c4: list[dict], cd1: list[dict], rng: dict, price: float) -> dict:
+    """R93：四小時實體收破回踩線或下沿且站不回來，才把風險打開到更深的錨。
+    暫定定義（報告第 5 節第 2 項待確認）：最近 R93_BREAK_CONFIRM 根已收 4h 收盤都在線下、現價也在線下＝站不回來；
+    只有最新一根收在線下＝剛收破待確認；最近 R93_RECLAIM_LOOK 根內收破過、現在已站回＝插針。
+    日線收盤在下沿下方也算站不回來。影線不算。"""
+    lo = float(rng["low"])
+    levels = [float(x) for x in (rng.get("pullback"), lo) if x is not None]
+    out = {"on": False, "level": None, "pending": None, "reclaimed": None, "rule": "四小時實體收破且站不回來"}
+    if not c4:
+        return out
+    last = c4[-R93_BREAK_CONFIRM:]
+    for L in sorted(levels):  # 先看更低的那條
+        daily_below = bool(cd1 and L == lo and cd1[-1]["close"] < L)
+        if (len(last) == R93_BREAK_CONFIRM and all(r["close"] < L for r in last) and price < L) or (daily_below and price < L):
+            out.update(on=True, level=L)
+            return out
+    for L in sorted(levels):
+        if c4[-1]["close"] < L and price < L:
+            out["pending"] = L
+            return out
+    for L in sorted(levels, reverse=True):
+        if any(r["close"] < L for r in c4[-R93_RECLAIM_LOOK:]) and c4[-1]["close"] >= L and price >= L:
+            out["reclaimed"] = L
+            break
+    return out
 
 
 def check_state(state: dict, market: dict) -> dict:
@@ -798,7 +787,9 @@ def check_state(state: dict, market: dict) -> dict:
         return crossed_after(close_streak(cd1, pred), birth, strict=True)
     # 脫離／重算只看已收完日線（R27：要撐過幾天才算）。4h 只標記試探。
     # 同一根日線不能重複用來重算；收在區間外的那一段要在框成立之後才從另一側收過來。
-    if c1 is not None and c1 < lo:
+    if c1 is not None and c1 < lo and rng.get("r93"):
+        guard.append(f"日線收盤 {fmt_px(c1, 1)} 在下沿下方；R93 盒子不自動作廢，先把風險打開到更深的錨，日線收破錨才重畫")
+    elif c1 is not None and c1 < lo:
         if _fresh(lambda c: c < lo):
             departed = True
             events.append({"type": "depart_below", "tf": "1d", "close": c1, "level": lo,
@@ -889,7 +880,7 @@ def check_state(state: dict, market: dict) -> dict:
             note += f"（連續 {fourh_consecutive} 根收盤越出，仍不重算）"
         intra.append({"type": "fourh_probe", "side": fourh_probe,
                       "consecutive": fourh_consecutive, "close": c4, "note": note})
-    if pos == "lower_zone" or (last_4h and last_4h["low"] <= (rng.get("val") or rng["fib_0886"])) or (last_1d and last_1d["low"] <= (rng.get("val") or rng["fib_0886"])):
+    if pos == "lower_zone" or (last_4h and last_4h["low"] <= (rng.get("val") or rng.get("fib_0886") or lo)) or (last_1d and last_1d["low"] <= (rng.get("val") or rng.get("fib_0886") or lo)):
         intra.append({"type": "scale_in_zone", "levels": rng["lower_supports"],
                       "note": "已進入或觸及下沿分批區，沿用原劇本，不重算主區間"})
     if pos == "upper_zone" or (last_4h and last_4h["high"] >= hi - upper_band(rng)) or (last_1d and last_1d["high"] >= hi - upper_band(rng)):
@@ -899,13 +890,17 @@ def check_state(state: dict, market: dict) -> dict:
 
     distances = {
         "to_val": round(price - rng["val"], 1),
-        "to_fib_0886": round(price - rng["fib_0886"], 1),
+        "to_fib_0886": round(price - rng["fib_0886"], 1) if rng.get("fib_0886") is not None else None,
         "to_range_low": round(price - lo, 1),
         "to_range_high": round(hi - price, 1),
         "to_stand_firm": round(zone[0] - price, 1),
         "to_stop": round(price - stop, 1),
     }
+    r93b = r93_break_view(closed_bars(h4), cd1, rng, market["price"]) if rng.get("r93") else None
+    if r93b and r93b.get("on"):
+        guard.append(f"四小時實體收破 {fmt_px(r93b['level'])} 站不回來，風險打開到 {fmt_px(rng.get('deep_anchor') or stop)}")
     return {
+        "r93_break": r93b,
         "departed": departed,
         "recompute": departed,
         "recompute_bar": birth,
@@ -1400,6 +1395,95 @@ def double_inside_view(cd1: list[dict]) -> dict | None:
             "rise": round(rise, 3), "status": status, "retests": retests}
 
 
+# ---------------------------------------------------------------------------
+# 規則庫 2026-11-30（R93–R97）
+# ---------------------------------------------------------------------------
+try:
+    from zoneinfo import ZoneInfo
+    NEW_YORK = ZoneInfo("America/New_York")
+except Exception:  # pragma: no cover
+    NEW_YORK = None
+# 紐約證交所全日休市日（2026–2027）。半日市（感恩節隔天、平安夜）照常算開盤。
+US_HOLIDAYS = {
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19", "2026-07-03",
+    "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18", "2027-07-05",
+    "2027-09-06", "2027-11-25", "2027-12-24",
+}
+
+
+def _us_open_at(dt: datetime) -> bool:
+    if NEW_YORK is None:
+        return False
+    ny = dt.astimezone(NEW_YORK)
+    if ny.weekday() >= 5 or ny.strftime("%Y-%m-%d") in US_HOLIDAYS:
+        return False
+    m = ny.hour * 60 + ny.minute
+    return 9 * 60 + 30 <= m < 16 * 60
+
+
+def _us_session_between(t0: datetime, t1: datetime) -> bool:
+    """t0 到 t1 之間有沒有美股正常開盤的時段（每 30 分鐘取樣）。"""
+    t = t0
+    while t <= t1:
+        if _us_open_at(t):
+            return True
+        t += timedelta(minutes=30)
+    return False
+
+
+def us_filter_view(now: datetime, market: dict) -> dict:
+    """R95：比特幣短線跟著美股走。休市時走出來的拉升、或單根消息急拉，都不當趨勢起點。
+    closed_rally：近兩天 4h 低點起漲 R95_RALLY_PCT 以上，而且從低點到現在美股都還沒開過盤。
+    pump：最近 3 根已收 4h 有一根漲 R95_PUMP_PCT 以上、實體是前 30 根中位數 2 倍以上（消息急拉的代理，不讀新聞）。"""
+    out = {"open_now": _us_open_at(now), "holiday_today": False, "closed_rally": False, "pump": False}
+    if NEW_YORK is not None:
+        out["holiday_today"] = now.astimezone(NEW_YORK).strftime("%Y-%m-%d") in US_HOLIDAYS
+    c4 = closed_bars(market["klines"].get("4h") or [])
+    price = float(market["price"])
+    if len(c4) >= 12:
+        look = c4[-12:]
+        low_bar = min(look, key=lambda r: r["low"])
+        rise = price / low_bar["low"] - 1.0 if low_bar["low"] else 0.0
+        out["rise_from_low"] = round(rise, 4)
+        if rise >= R95_RALLY_PCT:
+            t0 = taipei_of(low_bar["open_time"])
+            out["closed_rally"] = not _us_session_between(t0, now)
+    if len(c4) >= 33:
+        bodies = [abs(r["close"] - r["open"]) for r in c4[-33:-3]]
+        med = statistics.median(bodies) if bodies else 0.0
+        for r in c4[-3:]:
+            if r["open"] and (r["close"] / r["open"] - 1.0) >= R95_PUMP_PCT and med and abs(r["close"] - r["open"]) >= 2 * med:
+                out["pump"] = True
+    out["no_trend_start"] = bool(out["closed_rally"] or out["pump"])
+    return out
+
+
+def r94_view(cd1: list[dict], rng: dict | None, ma_d: dict | None, birth: str | None) -> dict:
+    """R94：回到上沿或短暫創新高都不是重倉多。四個條件都要滿足才算多頭趨勢回來：
+    1 充分震盪：框成立後至少 R94_MIN_DAYS 根已收日線，而且近 10 根是震盪盤（R90 效率比）；
+    2 再回測：框成立後有一根日線低點回到中段下緣以下；
+    3 下降趨勢有效突破：最近兩根已收日線都收在上沿上方；
+    4 MA120：日線收在上方、均線走平（R01）。顧比第一波轉綠只當觀察，不算條件。"""
+    out = {"trend_back": False, "missing": []}
+    if not rng or rng.get("high") is None or not cd1:
+        out["missing"] = ["沒有主區間"]
+        return out
+    after = [r for r in cd1 if birth is None or bar_date(r) > birth]
+    reg = regime_view(cd1)
+    mz = rng.get("mid_zone") or [rng.get("val") or rng["low"], rng["high"]]
+    conds = {
+        "充分震盪": len(after) >= R94_MIN_DAYS and reg.get("kind") == "range",
+        "再回測": any(r["low"] <= float(mz[0]) for r in after),
+        "下降趨勢有效突破": len(cd1) >= 2 and all(r["close"] > float(rng["high"]) for r in cd1[-2:]),
+        "MA120": bool(ma_d and ma_d.get("heavy_long_ok")),
+    }
+    out["conditions"] = conds
+    out["missing"] = [k for k, v in conds.items() if not v]
+    out["trend_back"] = not out["missing"]
+    return out
+
+
 def rules_view(market: dict, rng: dict | None, check: dict, ma_d: dict | None) -> dict:
     cd1 = closed_bars(market["klines"]["1d"])
     price = market["price"]
@@ -1407,7 +1491,8 @@ def rules_view(market: dict, rng: dict | None, check: dict, ma_d: dict | None) -
     out = {"revision": RULES_REVISION, "applied": RULES_APPLIED, "not_applied": RULES_NOT_APPLIED,
            "cycle": cycle_view(ma_d, cd1), "regime": regime_view(cd1), "dump": dump_view(cd1, price),
            "divergence": divergence_view(cd1), "double_inside": double_inside_view(cd1),
-           "false_break": None, "left_tries": 0, "left_exhausted": False}
+           "false_break": None, "left_tries": 0, "left_exhausted": False,
+           "us": check.get("us_filter") or {}, "r94": r94_view(cd1, rng, ma_d, birth)}
     if rng and rng.get("low") is not None:
         out["false_break"] = false_break_view(cd1, rng, birth)
         out["left_tries"] = left_tries_view(cd1, rng, birth, price)
@@ -1452,7 +1537,9 @@ def rules_candidates(st: str, rv: dict | None, check: dict, rng: dict | None,
     px = (check or {}).get("price")
     val = (rng or {}).get("val") or (rng or {}).get("fib_0886") or (rng or {}).get("low")
     near_batch = st == "lower" or (st == "mid" and px is not None and val is not None
-                                   and float(px) <= float(val) + NEAR_UPPER)
+                                   and float(px) <= float(val) + NEAR_UPPER and not (rng or {}).get("r93"))
+    us = rv.get("us") or {}
+    r93 = bool((rng or {}).get("r93"))
     left_ok = st == "lower" and not rv.get("left_exhausted") and not dump.get("on")
     entry = False  # R79：結論可以進場（分批、跟進、假突破反向單）時才提倉位
     # R88：站穩後回踩的停損、左側最多兩次
@@ -1491,8 +1578,16 @@ def rules_candidates(st: str, rv: dict | None, check: dict, rng: dict | None,
         out.append((2, "pre", "R80", "大週期還在牛市，下沿跌破先當假的看，不追空。"))
     elif st == "mid" and reg.get("kind") == "range":
         out.append((2, "pre", "R87", "區間還在震盪，不要來回做；高倍要等日線完全脫離區間再追。"))
+    # R95：跟著美股走；休市或消息急拉不當趨勢起點
+    if r93 or us.get("no_trend_start"):
+        if us.get("no_trend_start") and st in ("upper", "upper_half", "mid", "stand_firm", "stand_firm_retest", "reclaim_pending"):
+            why = "美股休市時拉上來的" if us.get("closed_rally") else "消息急拉上來的"
+            out.append((1.5, "pre", "R95", f"這一段比特幣沒有自己的態度，跟著美股走；這波是{why}，先不當趨勢起點，等美股開盤再定性。"))
+        elif st in ("lower", "mid", "upper_half", "upper", "risk_open"):
+            tail = "美股開盤走弱時，先保護反彈單。" if st in ("upper_half", "upper") else "美股休市或消息拉起來的反彈，都不當趨勢起點。"
+            out.append((2.5, "pre", "R95", "這一段比特幣沒有自己的態度，跟著美股走，" + tail))
     # R25 補丁：已經大跌約 11% 不再追空
-    if dump.get("on") and st in ("invalid", "lower", "stand_firm_lost", "no_range"):
+    if dump.get("on") and st in ("invalid", "lower", "stand_firm_lost", "no_range", "risk_open"):
         out.append((3, "pre", "R25", "已經從近期高點跌了一成多，不再追空；等止跌、走出一段震盪，再找反彈的次高點空。"))
     # R92：分批不預掛滿，只在現價靠近分批區時寫
     if near_batch and not rv.get("left_exhausted"):
@@ -1520,9 +1615,9 @@ def rules_candidates(st: str, rv: dict | None, check: dict, rng: dict | None,
         out.append((5, "post", "R89", r89))
     # R81 背離只順勢平倉：手上有對應方向的單才有關
     dv = (rv.get("divergence") or {}).get("kind")
-    if dv == "top" and st in ("upper", "stand_firm", "stand_firm_retest"):
+    if dv == "top" and st in ("upper", "upper_half", "stand_firm", "stand_firm_retest"):
         out.append((6, "post", "R81", "日線出現頂背離，只拿來讓手上的多單減倉，不拿來摸頂做空。"))
-    elif dv == "bottom" and st in ("lower", "invalid", "no_range", "stand_firm_lost"):
+    elif dv == "bottom" and st in ("lower", "invalid", "no_range", "stand_firm_lost", "risk_open"):
         out.append((6, "post", "R81", "日線出現底背離，只拿來讓手上的空單減倉，不拿來抄底。"))
     # R03 補丁
     r03 = r03_sentence(macd_d, macd_w)
@@ -1530,12 +1625,12 @@ def rules_candidates(st: str, rv: dict | None, check: dict, rng: dict | None,
         out.append((7, "post", "R03", r03))
     # R90：RSI／布林只在相關位置提
     sig = reg.get("signal")
-    near_top = st == "upper"
+    near_top = st in ("upper", "upper_half")
     if sig == "overbought" and near_top:
         out.append((8, "post", "R90", "現在是震盪盤，日線 RSI 或布林通道已經到超買那一側，可以當上沿附近減倉的參考。"))
     elif sig == "oversold" and near_batch:
         out.append((8, "post", "R90", "現在是震盪盤，日線 RSI 或布林通道已經到超賣那一側，可以當下沿附近分批的參考。"))
-    elif sig == "trend_oversold" and st in ("lower", "invalid", "no_range", "stand_firm_lost"):
+    elif sig == "trend_oversold" and st in ("lower", "invalid", "no_range", "stand_firm_lost", "risk_open"):
         out.append((8, "post", "R90", "現在是下跌趨勢，RSI 超賣會一直鈍化，不拿來抄底。"))
     elif sig == "trend_overbought" and st in ("upper", "stand_firm", "stand_firm_retest"):
         out.append((8, "post", "R90", "現在是上漲趨勢，RSI 超買會一直鈍化，不拿來摸頂。"))
@@ -1657,7 +1752,9 @@ def enforce_min_width(rng: dict, market: dict, overhead: list[float]) -> dict:
 
 
 def upper_band(rng: dict) -> float:
-    """「靠近上沿」門檻：區間寬度 × NEAR_FRAC，最多 NEAR_UPPER。"""
+    """「靠近上沿」門檻：區間寬度 × NEAR_FRAC，最多 NEAR_UPPER。R93 盒子：寬度 × edge_frac，和下沿對稱。"""
+    if rng.get("r93") and rng.get("edge_frac"):
+        return float(rng["edge_frac"]) * (float(rng["high"]) - float(rng["low"]))
     return min(float(NEAR_UPPER), NEAR_FRAC * (float(rng["high"]) - float(rng["low"])))
 
 
@@ -1665,6 +1762,8 @@ def near_lower_edge(price, rng: dict) -> bool:
     """「靠近下沿」：現價離下沿不到區間寬度 × NEAR_FRAC。分批區（<= 價值區下沿）裡但離下沿還遠，就寫「進到分批區」。"""
     if price is None:
         return True
+    if rng.get("r93") and rng.get("val") is not None:
+        return float(price) <= float(rng["val"])
     return float(price) - float(rng["low"]) <= NEAR_FRAC * (float(rng["high"]) - float(rng["low"]))
 
 
@@ -1804,9 +1903,10 @@ def update_scenario_status(scenarios: list[dict], check: dict) -> list[dict]:
         if sid == "mid_wait":
             t["status"] = "active" if pos == "mid" else "inactive"
         elif sid == "scale_in_low":
-            t["status"] = "active" if pos == "lower_zone" else "pending"
+            t["status"] = ("invalid" if ((check.get("r93_break") or {}).get("on")) else
+                           "active" if pos == "lower_zone" else "pending")
         elif sid == "reduce_high":
-            t["status"] = "active" if pos == "upper_zone" and not check["stand_firm"]["ok"] else "pending"
+            t["status"] = "active" if pos in ("upper_zone", "upper_half") and not check["stand_firm"]["ok"] else "pending"
         elif sid == "stand_firm_long":
             side = check["stand_firm"].get("hold_side")
             if not check["stand_firm"]["ok"]:
@@ -1941,6 +2041,16 @@ def bias_line(check: dict, rng: dict, ma_d: dict) -> tuple[str, str, str]:
     st = voice_state(check, rng)
     stop = fmt_px(rng["final_stop"]) if rng and rng.get("final_stop") is not None else ""
     invalid = f"日線收盤跌破停損{(' ' + stop) if stop else ''}" if st != "invalid" else "這套已作廢，要重算"
+    if rng and rng.get("r93") and st in ("lower", "mid", "upper_half", "upper"):
+        invalid = "四小時實體收破回踩線或下沿、站不回來"
+    if st == "risk_open":
+        return ("觀望", "四小時實體收破、站不回來，風險打開到更深的錨，分批先停，多單認錯", "日線收破更深的錨就重畫區間")
+    if st == "upper_half":
+        return ("減倉", "回到中段上緣上方，反彈單先減，不追多", invalid)
+    if st == "mid" and rng and rng.get("r93"):
+        if (check or {}).get("_below_mid"):
+            return ("觀望", "還在回踩線上方、還沒回到分批帶，先觀望，等靠近回踩線到下沿再分批", invalid)
+        return ("觀望", "還在區間中段，停損不好放，這裡不開新單、維持觀望", invalid)
     if st == "reclaim_pending":
         lv_ = fmt_px(check["reclaim_pending"]["level"])
         return ("觀望", "日線只收回一根，大週期還在熊市，先當假突破看，不追", f"日線收回 {lv_} 下方就當假突破")
@@ -1992,7 +2102,11 @@ def voice_state(check: dict, rng: dict | None) -> str:
         return "invalid"
     if check.get("departed") and check.get("position") == "above":
         return "upper"
+    if ((check or {}).get("r93_break") or {}).get("on"):
+        return "risk_open"
     pos = check.get("position")
+    if pos == "upper_half":
+        return "upper_half"
     if pos == "lower_zone":
         return "lower"
     if pos == "upper_zone":
@@ -2136,7 +2250,9 @@ def render_btc_short(now: datetime, market: dict, rng: dict, check: dict, ma_d: 
         z0, z1 = fmt_px(rng["stand_firm_zone"][0]), fmt_px(rng["stand_firm_zone"][1])
         body = (
             head + f"已經突破並站上框。前高框是 {z0} 到 {z1}："
-            "實體還在框上面就做多，實體跌回框裡就認錯停損，必要時反手。"
+            + ("實體還在框上面就做多，實體跌回框裡就認錯停損，必要時反手。"
+               if ((rv or {}).get("r94") or {}).get("trend_back") else
+               "實體還在框上面只做小倉，不轉重倉多，實體跌回框裡就認錯停損；要等充分震盪、再回測，下降趨勢有效突破，均線條件也過了，才算多頭回來。") +
             "目標先看最近的密集區，不要看太遠。"
         )
         return (body + ma + macd).strip() + "\n"
@@ -2154,6 +2270,8 @@ def render_btc_short(now: datetime, market: dict, rng: dict, check: dict, ma_d: 
             "這裡先不做多，等下一根日線收盤，收回框上才算守住，收在框下就不算站穩。"
         )
         return (body + ma + macd).strip() + "\n"
+    if rng.get("r93") and st in ("lower", "mid", "upper_half", "upper", "risk_open") and _pressure(check, rng)["kind"] == "edge" or st == "risk_open":
+        return (r93_btc_body(head, st, rng, check, rv) + ma + macd + r93_probe_voice(check, st)).strip() + "\n"
     if st == "upper":
         return (upper_btc_body(head, rng, check, lo, hi, stop, batch, confirm) + ma + macd + probe).strip() + "\n"
     if st == "lower" and (rv or {}).get("left_exhausted"):
@@ -2175,6 +2293,70 @@ def render_btc_short(now: datetime, market: dict, rng: dict, check: dict, ma_d: 
         body += f"靠近上沿就減倉，要突破並站穩 {confirm} 確認帶才算轉強。"
     text = body + ma + macd + probe
     return text.strip() + "\n"
+
+
+def r93_btc_body(head: str, st: str, rng: dict, check: dict, rv: dict | None) -> str:
+    """R93 盒子的 /btc 段。每個價位只寫一次；「四小時」用中文，避免和 4 小時試探句的數字重複。"""
+    lo, hi = fmt_px(rng["low"]), fmt_px(rng["high"])
+    pb = fmt_px(rng.get("pullback") or rng["low"])
+    deep = fmt_px(rng.get("deep_anchor") or rng["final_stop"])
+    m0, m1 = (fmt_px(x) for x in rng["mid_zone"])
+    confirm = fmt_px(rng["stand_firm_zone"][1])
+    rv = rv or {}
+    no_heavy = "就算回到上沿或短暫創新高，也不轉重倉多"
+    if st == "risk_open":
+        L = float(check["r93_break"]["level"])
+        if abs(L - float(rng["low"])) < 0.51:
+            return (head + f"四小時已經實體收破下沿 {lo}，而且站不回來，風險打開到更深的 {deep} 或以下。"
+                    f"分批先停，手上的多單認錯；回踩線 {pb} 和上沿 {hi} 先不動，日線收破更深的錨才重畫區間。")
+        return (head + f"四小時已經實體收破回踩線 {pb}，而且站不回來，風險打開到更深的 {deep} 或以下。"
+                f"分批先停，手上的多單認錯；主區間 {lo} 到 {hi} 先不動，日線收破更深的錨才重畫區間。")
+    if st == "lower":
+        if rv.get("left_exhausted"):
+            loc = lower_word(check, rng) + "，但左側已經試過兩次，這次先不接，等站回來再說"
+        elif (rv.get("dump") or {}).get("on"):
+            loc = "已經跌進下沿分批區，但現在是恐慌急跌，分批先不預掛，看到止跌反應再接"
+        elif ((check or {}).get("r93_break") or {}).get("pending") is not None:
+            pend = float(check["r93_break"]["pending"])
+            which = "下沿" if abs(pend - float(rng["low"])) < 0.51 else "回踩線"
+            loc = lower_word(check, rng) + f"，但四小時剛實體收破{which}，下一根站不回來才算真破，先別急著接"
+        else:
+            loc = lower_word(check, rng) + "，可以分批做現貨或小倉多"
+        return (head + f"{loc}。主區間是 {lo} 到 {hi}，中段大約 {m0} 到 {m1} 不開新單；"
+                f"{pb} 是跌破後的回踩線，靠近它和下沿才分批，四小時實體收破、站不回來就認錯，風險會打開到更深的 {deep}。"
+                f"反彈到中段上緣就先減，到上沿附近再減；{no_heavy}。")
+    if st == "mid" and float(check.get("price") or 0) < float(rng["mid_zone"][0]):
+        return (head + f"還在回踩線上方、還沒回到分批帶，這裡先觀望，不開新單。主區間是 {lo} 到 {hi}，"
+                f"等靠近 {pb} 回踩線到下沿這一帶再分批現貨或小倉多，四小時實體收破、站不回來就認錯，風險會打開到更深的 {deep}；"
+                f"反彈到中段 {m0} 到 {m1} 不追，靠近上沿就減倉，{no_heavy}。")
+    if st == "mid":
+        return (head + f"還在主區間中段，停損不好放，這裡不開新單、維持觀望。主區間是 {lo} 到 {hi}，中段大約 {m0} 到 {m1}；"
+                f"往下靠近 {pb} 回踩線和下沿才分批現貨或小倉多，四小時實體收破、站不回來就認錯，風險會打開到更深的 {deep}；"
+                f"往上靠近上沿就減倉，{no_heavy}。")
+    if st == "upper_half":
+        return (head + f"已經回到中段上緣 {m1} 上方，反彈單可以先減，不追多。主區間是 {lo} 到 {hi}，中段下緣大約 {m0}；"
+                f"往下靠近 {pb} 回踩線和下沿才再分批，四小時實體收破、站不回來就認錯，風險會打開到更深的 {deep}。"
+                f"{no_heavy}；要突破並站穩 {confirm} 確認帶，再等充分震盪、再回測，下降趨勢有效突破，均線條件也過了，才算多頭回來。")
+    # upper
+    return (head + f"已經靠近上沿 {hi}，這裡先減倉，不要追多。主區間下沿是 {lo}，中段大約 {m0} 到 {m1} 不開新單；"
+            f"往下靠近 {pb} 回踩線和下沿才再分批，四小時實體收破、站不回來就認錯，風險會打開到更深的 {deep}。"
+            f"{no_heavy}；要突破並站穩 {confirm} 確認帶，再等充分震盪、再回測，下降趨勢有效突破，均線條件也過了，才算多頭回來。")
+
+
+def r93_probe_voice(check: dict, st: str) -> str:
+    """R93 盒子的四小時說法：剛收破待確認、或收破又站回（插針）。已站不回來時由 risk_open 主句處理。"""
+    b = (check or {}).get("r93_break") or {}
+    if st == "risk_open" or b.get("on"):
+        return ""
+    pend, rec = b.get("pending"), b.get("reclaimed")
+    rng_lo = (check or {}).get("_r93_low")
+    if pend is not None and st != "lower":
+        which = "下沿" if rng_lo is not None and abs(float(pend) - float(rng_lo)) < 0.51 else "回踩線"
+        return f"四小時剛實體收破{which}，下一根站不回來才算真破，先別急著接。"
+    if rec is not None:
+        which = "下沿" if rng_lo is not None and abs(float(rec) - float(rng_lo)) < 0.51 else "回踩線"
+        return f"四小時曾經收破{which}又站回來，先當插針看，日線還沒收出脫離，主區間先不重算。"
+    return ""
 
 
 def _above_confirm(check: dict | None, rng: dict) -> bool:
@@ -2248,6 +2430,17 @@ def key_levels_voice(rng: dict, st: str, check: dict | None = None) -> str:
         return f"前高框 {z0}–{z1}；回測沒守住，等日線收盤再判"
     batch = batch_levels_text(rng)
     confirm = fmt_px(rng["stand_firm_zone"][1])
+    if rng.get("r93") and rng.get("mid_zone"):
+        m0, m1 = (fmt_px(x) for x in rng["mid_zone"])
+        pb = fmt_px(rng.get("pullback") or rng["low"])
+        deep = fmt_px(rng.get("deep_anchor") or rng["final_stop"])
+        if st == "risk_open":
+            L = fmt_px((check or {}).get("r93_break", {}).get("level") or rng["low"])
+            if L == lo:
+                return f"四小時收破下沿 {lo} 站不回來；回踩 {pb}；上沿 {hi}；風險打開到 {deep}"
+            return f"四小時收破回踩 {pb} 站不回來；主區間 {lo}–{hi}；風險打開到 {deep}"
+        if _pressure(check, rng)["kind"] == "edge":
+            return f"主區間 {lo}–{hi}；中段 {m0}–{m1} 不開新單；回踩 {pb}；更深的錨 {deep}；上沿確認到 {confirm}"
     if st == "upper":
         pv = _pressure(check, rng)
         if pv["kind"] == "overhead" and pv.get("in_confirm"):
@@ -2260,6 +2453,25 @@ def key_levels_voice(rng: dict, st: str, check: dict | None = None) -> str:
 
 
 def short_direction_voice(st: str, check: dict) -> str:
+    if (check or {}).get("_r93") and st in ("lower", "mid", "upper_half", "upper", "risk_open"):
+        us = "比特幣這一段跟著美股走，美股休市或消息拉起來的反彈不當趨勢起點。"
+        nh = "就算回到上沿或短暫創新高，也不轉重倉多。"
+        if st == "risk_open":
+            return "四小時實體收破、站不回來，風險打開到更深的錨，分批先停，手上的多單認錯；日線收破更深的錨才重畫區間。"
+        if st == "lower" and ((check or {}).get("r93_break") or {}).get("pending") is not None:
+            return (("已經靠近下沿" if (check or {}).get("near_lower_edge", True) else "已經進到分批區")
+                    + "，但四小時剛實體收破，下一根站不回來才算真破，先別急著接；站不回來就認錯。反彈到中段上緣先減，靠近上沿再減；" + nh + us)
+        if st == "lower":
+            return (("已經靠近下沿" if (check or {}).get("near_lower_edge", True) else "已經進到分批區")
+                    + "，可以分批做現貨或小倉多；四小時實體收破回踩線或下沿、站不回來就認錯。反彈到中段上緣先減，靠近上沿再減；" + nh + us)
+        if st == "mid" and (check or {}).get("_below_mid"):
+            return "還在回踩線上方、還沒回到分批帶，這裡先觀望，不開新單；等靠近回踩線到下沿這一帶再分批，反彈到中段不追，靠近上沿就減倉。" + nh + us
+        if st == "mid":
+            return "還在區間中段，停損不好放，這裡不開新單、維持觀望；往下靠近回踩線和下沿才分批，往上靠近上沿就減倉。" + nh + us
+        if st == "upper_half":
+            return "已經回到中段上緣上方，反彈單可以先減，不追多；美股開盤走弱時先保護反彈單。" + nh + "要充分震盪、再回測、下降趨勢有效突破，均線條件也過了，才算多頭回來。"
+        if st == "upper":
+            return "已經靠近上沿，這裡先減倉，不要追多；美股開盤走弱時先保護反彈單。" + nh + "要充分震盪、再回測、下降趨勢有效突破，均線條件也過了，才算多頭回來。"
     if st == "no_range":
         return "還在急跌，先等日線長下影收回，或連續至少 3 根日線橫盤、最後一根不再創新低，再定區間；停頓前，不抄底、也不追空。"
     if st == "invalid":
@@ -2267,6 +2479,8 @@ def short_direction_voice(st: str, check: dict) -> str:
     if st == "reclaim_pending":
         return "日線收回這道價位，但大週期還在熊市、只收回一根，先當假突破看，不追；要再一根日線收在這道價位上方，或回踩不破，才算轉強。"
     if st == "stand_firm":
+        if not (check or {}).get("_r94_ok"):
+            return "已經突破並站上框，實體還在框上面只做小倉，不轉重倉多；實體跌回框裡就認錯停損。要充分震盪、再回測、下降趨勢有效突破，均線條件也過了，才算多頭回來。"
         return "已經突破並站上框，實體還在框上面就做多；實體跌回框裡就認錯停損，必要時反手。目標先看最近的密集區，不要看太遠。"
     if st == "stand_firm_retest":
         return "日線收在框上，現價回到框裡回測；守住、實體沒跌回框下才繼續偏多，這裡先不追，實體跌回框下就認錯停損。"
@@ -2338,7 +2552,7 @@ def render_report(now: datetime, market: dict, rng: dict, check: dict, ma_d: dic
             obs += "。"
     if macd:
         obs += macd if macd.endswith("。") else macd + "。"
-    probe = probe_voice(check)
+    probe = r93_probe_voice(check, st) if (check or {}).get("_r93") else probe_voice(check)
     if probe:
         obs += probe
     lines.append("觀察｜" + obs)
@@ -2389,10 +2603,32 @@ def parse_when(s: str | None) -> datetime:
     raise ValueError(f"無法解析 --when：{s}")
 
 
+HERE = Path(__file__).resolve().parent
+PROD_OUT = HERE / "out" / "short_model"
+PROD_STATE = HERE / "state" / "short_model"  # 狀態檔不放 out/：換機時 out、build、dist 會被清掉
+
+
+def state_dir_for(out_dir: Path, state_dir: str | None = None) -> Path:
+    """狀態檔目錄：--state-dir ＞ 環境變數 SHORT_MODEL_STATE_DIR ＞ 正式輸出目錄就用 state/short_model ＞ 其他（試算）跟輸出目錄放一起。"""
+    if state_dir:
+        return Path(state_dir)
+    if os.environ.get("SHORT_MODEL_STATE_DIR"):
+        return Path(os.environ["SHORT_MODEL_STATE_DIR"])
+    try:
+        if Path(out_dir).resolve() == PROD_OUT.resolve():
+            return PROD_STATE
+    except OSError:
+        pass
+    return Path(out_dir)
+
+
 def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market: dict | None = None,
-        price: float | None = None, when: str | None = None, market_file: str | None = None) -> dict:
+        price: float | None = None, when: str | None = None, market_file: str | None = None,
+        state_dir: str | None = None) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
-    state_path = out_dir / "short_model_state.json"
+    sd = state_dir_for(out_dir, state_dir)
+    sd.mkdir(parents=True, exist_ok=True)
+    state_path = sd / "short_model_state.json"
     now = parse_when(when)
 
     if seed or not state_path.exists():
@@ -2404,6 +2640,8 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
         market = json.loads(Path(market_file).read_text())
     if market is None:
         market = fetch_market(skip_ticker=price is not None)
+        if os.environ.get("SHORT_MODEL_SAVE_MARKET"):
+            Path(os.environ["SHORT_MODEL_SAVE_MARKET"]).write_text(json.dumps(market))
     if price is not None:
         market = dict(market)
         market["price"] = float(price)
@@ -2414,6 +2652,7 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
     macd_4 = macd_view(market["klines"]["4h"])
 
     check = check_state(state, market)
+    check["us_filter"] = us_filter_view(now, market)
     if not state.get("last_recompute_bar") and check.get("recompute_bar"):
         state["last_recompute_bar"] = check["recompute_bar"]
     if state.get("overhead_levels") is None:
@@ -2431,6 +2670,20 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
             check["position"] = "upper_zone"
         check["reason_text"] = (f"日線收盤 {fmt_px(_gate['close'], 1)} 由下往上收回 {fmt_px(_gate['level'])}，"
                                 f"但大週期還在熊市、連續收在上方只有 {_gate['closes_above']} 根，算收回還沒確認，主區間先不重算")
+    # R95：美股休市或消息急拉打出來的往上事件，不當趨勢起點，主區間先不往上重算
+    _ups = {"reclaim_overhead", "depart_above", "stand_firm"}
+    if (not force_recompute and not _gate and check["us_filter"].get("no_trend_start")
+            and any(e.get("type") in _ups for e in check.get("events") or [])
+            and not any(e.get("type") in ("depart_below", "stop_break") for e in check.get("events") or [])):
+        check["us_hold"] = True
+        check["events_pending"] = check.get("events") or []
+        check["events"] = []
+        check["recompute"] = False
+        check["departed"] = False
+        check["stand_firm"] = {**check["stand_firm"], "ok": False}
+        if check.get("position") == "above":
+            check["position"] = "upper_zone"
+        check["reason_text"] = "往上的事件發生在美股休市或消息急拉，先不當趨勢起點，主區間先不往上重算"
     if force_recompute or check["recompute"]:
         reason = check["reason_text"] if check["recompute"] else "手動強制重算"
         ev_types = {e.get("type") for e in check.get("events") or []}
@@ -2457,7 +2710,8 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
                 overhead = sorted(set(overhead) | {float(old_rng["low"])})
         new_rng = enforce_min_width(new_rng, market, overhead)
         state["overhead_levels"] = [x for x in overhead if x > new_rng["high"]]
-        state["main_range"] = {**state.get("main_range", {}), **new_rng}
+        _old = {k: v for k, v in state.get("main_range", {}).items() if k not in ("r93", "mid_zone", "pullback", "deep_anchor")}
+        state["main_range"] = {**_old, **new_rng}  # 重算後不再是 R93 盒子，回到一般流程
         state["scenarios"] = scenarios_from_range(state["main_range"])
         state["last_recompute_reason"] = reason
         _lb = _last_closed(market["klines"]["1d"])
@@ -2473,6 +2727,9 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
     state["scenarios"] = update_scenario_status(state["scenarios"], check)
     rng = state["main_range"]
     check["near_lower_edge"] = near_lower_edge(market["price"], rng)
+    check["_r93"] = bool(rng.get("r93"))
+    check["_r93_low"] = rng.get("low")
+    check["_below_mid"] = bool(rng.get("r93") and rng.get("mid_zone") and float(market["price"]) < float(rng["mid_zone"][0]))
 
     payload = {
         "generated_at": fmt_time(now),
@@ -2493,6 +2750,7 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
     macd_w = macd_view(market["klines"]["1w"]) if market["klines"].get("1w") else {"ok": False}
     payload["macd"]["1w"] = macd_w
     rv = rules_view(market, rng, check, ma_d)
+    check["_r94_ok"] = bool((rv.get("r94") or {}).get("trend_back"))
     rs = rules_sync_check(state)
     _RULES_STATUS.clear()
     _RULES_STATUS.update(rs)
@@ -2684,7 +2942,7 @@ def demo_states(out_dir: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="BTC 短線模型每日檢查（試做，不上線）")
     p.add_argument("--out", default=str(DEFAULT_OUT), help="輸出目錄")
-    p.add_argument("--seed", action="store_true", help="重建初始狀態（11/17 已確認結論）")
+    p.add_argument("--seed", action="store_true", help="重建初始狀態（2026-11-30 R93 盒子）")
     p.add_argument("--force-recompute", action="store_true", help="強制重算主區間（試做／除錯用）")
     p.add_argument("--forecast-short", action="store_true", help="只把【短線】段印到 stdout，供 publish 使用")
     p.add_argument("--levels", action="store_true", help="只把 levels JSON 印到 stdout，供 publish 使用")
@@ -2692,6 +2950,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--price", type=float, default=None, help="沿用發布標題現價，不再自己抓 ticker")
     p.add_argument("--when", default=None, help="台北時間 YYYY-MM-DD HH:MM，沿用發布標題時間")
     p.add_argument("--market-file", default=None, help="回測用：讀已存好的 K 線 JSON，不抓盤")
+    p.add_argument("--state-dir", default=None, help="狀態檔目錄；正式預設 state/short_model（不放 out/）")
     args = p.parse_args(argv)
     if args.demo_states:
         return demo_states(Path(args.demo_states))
@@ -2702,7 +2961,7 @@ def main(argv: list[str] | None = None) -> int:
     if not when and os.environ.get("BTC_SPOT_WHEN"):
         when = os.environ["BTC_SPOT_WHEN"]
     payload = run(Path(args.out), force_recompute=args.force_recompute, seed=args.seed,
-                  price=price, when=when, market_file=args.market_file)
+                  price=price, when=when, market_file=args.market_file, state_dir=args.state_dir)
     chk = payload["check"]
     status = (f"來源 {payload['kline_source']}  現價 {payload['price']:.1f}  "
               f"脫離={chk['departed']}  重算={payload['recomputed']}  "

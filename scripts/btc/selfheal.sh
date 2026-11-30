@@ -79,7 +79,7 @@ fi
 [ -f "$OJ" ] && { age=$(( ($(date +%s)-$(date -d "$(python3 -c "import json;print(json.load(open('$OJ'))['date'])" 2>/dev/null || echo 1970-01-01)" +%s))/3600 )); [ $age -le 30 ] || w "onchain_latest.json stale ${age}h"; }
 
 [ -d btcsent ] || { cp -r "$R/btcsent" btcsent 2>/dev/null && fixed+=("restored:btcsent") || w "btcsent missing"; }
-for d in out out/positioning out/publish out/grid out/kol; do [ -d "$d" ] || { mkdir -p "$d"; fixed+=("mkdir:$d"); }; done
+for d in out out/positioning out/publish out/grid out/kol out/short_model state/short_model; do [ -d "$d" ] || { mkdir -p "$d"; fixed+=("mkdir:$d"); }; done
 if ! .venv/bin/python -c "import requests,numpy,pandas,matplotlib,PIL,bs4" 2>/dev/null; then
   python3 -m venv .venv && .venv/bin/pip install -q requests numpy pandas matplotlib pillow beautifulsoup4 yt_dlp curl_cffi scrapling >/dev/null 2>&1 \
     && fixed+=("venv-rebuilt") || w ".venv rebuild failed"

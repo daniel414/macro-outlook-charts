@@ -497,6 +497,10 @@ def _short_model_script():
 def _short_model_out():
     return os.path.join(HERE, "out", "short_model")
 
+def _short_model_state():
+    """短線狀態檔目錄：不放 out/（換機時 out、build、dist 會被清掉）。2026-11-30 R93 起。"""
+    return os.path.join(HERE, "state", "short_model")
+
 # 這次執行短線模型的結果：ok=False 時發布會沿用舊短線段，必須寫 log、在輸出標記（不能默默發出去）
 SHORT_RUN = {"ok": None, "reason": "", "warns": [], "fallback": ""}
 SHORT_FALLBACK_LOG = os.path.join(HERE, "logs", "short_fallback.log")
@@ -535,7 +539,7 @@ def run_short_model(price=None, when=None):
         return None
     out = _short_model_out()
     os.makedirs(out, exist_ok=True)
-    cmd = [sys.executable, script, "--out", out]
+    cmd = [sys.executable, script, "--out", out, "--state-dir", _short_model_state()]
     if price is not None:
         cmd += ["--price", str(price)]
     if when is not None:
@@ -628,7 +632,7 @@ def fetch_levels(price=None, when=None, reuse=False):
     try:
         script = _short_model_script()
         if script:
-            cmd = [sys.executable, script, "--levels", "--out", outdir]
+            cmd = [sys.executable, script, "--levels", "--out", outdir, "--state-dir", _short_model_state()]
             if price is not None:
                 cmd += ["--price", str(price)]
             if when is not None:
