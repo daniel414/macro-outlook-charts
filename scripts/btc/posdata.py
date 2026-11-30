@@ -12,6 +12,7 @@ fapi not used) + data.binance.vision daily dumps (backup / long history, 1-2 day
 Hyperliquid collection stopped 2026-10-20 (Daniel); its old rows (src=hyperliquid) and data/hl_top_addrs.json are kept.
 ts = bucket start, unix seconds UTC.
 """
+import os
 import argparse, json, sqlite3, sys, time, urllib.request
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent
@@ -262,6 +263,9 @@ def main():
         return False
     for k, f in jobs.items():
         if a.only and k not in a.only.split(","):
+            continue
+        if k == "okx" and not (a.only and "okx" in a.only.split(",")):   # OKX 收集已停（2026-11-26 授權移除）；只在 --only okx 手動時才跑
+            print(f"[{time.strftime('%F %T')}] posdata okx: skipped (OKX collection off)", flush=True)
             continue
         if k == "bitfinex" and not _bfx_on():
             print(f"[{time.strftime('%F %T')}] posdata bitfinex: skipped (collect_bitfinex off)", flush=True)
