@@ -2043,6 +2043,8 @@ def bias_line(check: dict, rng: dict, ma_d: dict) -> tuple[str, str, str]:
     invalid = f"日線收盤跌破停損{(' ' + stop) if stop else ''}" if st != "invalid" else "這套已作廢，要重算"
     if rng and rng.get("r93") and st in ("lower", "mid", "upper_half", "upper"):
         invalid = "四小時實體收破回踩線或下沿、站不回來"
+    if st == "risk_open" and below_anchor_pending(check, rng):
+        return ("觀望", "四小時實體收破、站不回來，現價已低於更深的錨，分批先停，多單認錯", "等日線收盤確認後才重畫區間")
     if st == "risk_open":
         return ("觀望", "四小時實體收破、站不回來，風險打開到更深的錨，分批先停，多單認錯", "日線收破更深的錨就重畫區間")
     if st == "upper_half":
@@ -2114,6 +2116,16 @@ def voice_state(check: dict, rng: dict | None) -> str:
     if pos in ("below", "above") and check.get("departed"):
         return "invalid"
     return "mid"
+
+
+def below_anchor_pending(check: dict | None, rng: dict | None) -> bool:
+    """R93 風險打開後，現價已在更深的錨下方，但日線還沒收盤確認（departed 仍是 False）。
+    這個狀態的固定寫法：「現價已低於更深的錨 X，等日線收盤確認後才重畫區間」。日線收破錨會走 stop_break → 重畫，不會停在這裡。"""
+    if not rng or not rng.get("r93") or not check or check.get("departed"):
+        return False
+    deep = rng.get("deep_anchor") or rng.get("final_stop")
+    px = check.get("price")
+    return deep is not None and px is not None and float(px) < float(deep)
 
 
 def batch_levels_text(rng: dict) -> str:
@@ -2306,6 +2318,11 @@ def r93_btc_body(head: str, st: str, rng: dict, check: dict, rv: dict | None) ->
     no_heavy = "就算回到上沿或短暫創新高，也不轉重倉多"
     if st == "risk_open":
         L = float(check["r93_break"]["level"])
+        if below_anchor_pending(check, rng):
+            which = f"下沿 {lo}" if abs(L - float(rng["low"])) < 0.51 else f"回踩線 {pb}"
+            keep = f"回踩線 {pb} 和上沿 {hi}" if abs(L - float(rng["low"])) < 0.51 else f"主區間 {lo} 到 {hi}"
+            return (head + f"四小時已經實體收破{which}，而且站不回來。分批先停，手上的多單認錯；{keep} 先不動。"
+                    f"現價已低於更深的錨 {deep}，等日線收盤確認後才重畫區間。")
         if abs(L - float(rng["low"])) < 0.51:
             return (head + f"四小時已經實體收破下沿 {lo}，而且站不回來，風險打開到更深的 {deep} 或以下。"
                     f"分批先停，手上的多單認錯；回踩線 {pb} 和上沿 {hi} 先不動，日線收破更深的錨才重畫區間。")
@@ -2436,6 +2453,10 @@ def key_levels_voice(rng: dict, st: str, check: dict | None = None) -> str:
         deep = fmt_px(rng.get("deep_anchor") or rng["final_stop"])
         if st == "risk_open":
             L = fmt_px((check or {}).get("r93_break", {}).get("level") or rng["low"])
+            if below_anchor_pending(check, rng):
+                if L == lo:
+                    return f"四小時收破下沿 {lo} 站不回來；回踩 {pb}；上沿 {hi}"
+                return f"四小時收破回踩 {pb} 站不回來；主區間 {lo}–{hi}"
             if L == lo:
                 return f"四小時收破下沿 {lo} 站不回來；回踩 {pb}；上沿 {hi}；風險打開到 {deep}"
             return f"四小時收破回踩 {pb} 站不回來；主區間 {lo}–{hi}；風險打開到 {deep}"
@@ -2456,6 +2477,10 @@ def short_direction_voice(st: str, check: dict) -> str:
     if (check or {}).get("_r93") and st in ("lower", "mid", "upper_half", "upper", "risk_open"):
         us = "比特幣這一段跟著美股走，美股休市或消息拉起來的反彈不當趨勢起點。"
         nh = "就算回到上沿或短暫創新高，也不轉重倉多。"
+        if st == "risk_open" and (check or {}).get("_below_anchor"):
+            deep_ = (check or {}).get("_deep_anchor")
+            tail = f"更深的錨 {deep_}，" if deep_ else "更深的錨，"
+            return "四小時實體收破、站不回來，分批先停，手上的多單認錯；現價已低於" + tail + "等日線收盤確認後才重畫區間。"
         if st == "risk_open":
             return "四小時實體收破、站不回來，風險打開到更深的錨，分批先停，手上的多單認錯；日線收破更深的錨才重畫區間。"
         if st == "lower" and ((check or {}).get("r93_break") or {}).get("pending") is not None:
@@ -2730,6 +2755,11 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
     check["_r93"] = bool(rng.get("r93"))
     check["_r93_low"] = rng.get("low")
     check["_below_mid"] = bool(rng.get("r93") and rng.get("mid_zone") and float(market["price"]) < float(rng["mid_zone"][0]))
+    check["_below_anchor"] = below_anchor_pending(check, rng)
+    check["_deep_anchor"] = fmt_px(rng.get("deep_anchor") or rng["final_stop"]) if rng.get("deep_anchor") or rng.get("final_stop") else None
+    if check["_below_anchor"]:
+        check["reason_text"] += (f"；現價 {fmt_px(market['price'], 1)} 已低於更深的錨 {fmt_px(rng.get('deep_anchor') or rng['final_stop'])}，"
+                                 "日線還沒收盤確認，先不重畫")
 
     payload = {
         "generated_at": fmt_time(now),
