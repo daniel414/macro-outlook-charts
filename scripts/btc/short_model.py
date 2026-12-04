@@ -2128,6 +2128,22 @@ def below_anchor_pending(check: dict | None, rng: dict | None) -> bool:
     return deep is not None and px is not None and float(px) < float(deep)
 
 
+def anchor_depart_voice(state: dict, market: dict) -> tuple[str, dict] | None:
+    """R93 盒子被「日線收盤跌破更深的錨」觸發重畫後，只要最新已收日線就是觸發那一根，公開文字寫出脫離原因。
+    只改文字，不改脫離／重算判定。回傳 (句子, {錨, 舊主區間})。"""
+    reason = str(state.get("last_recompute_reason") or "")
+    m = re.search(r"日線收盤\s*[\d,.]+\s*跌破最終停損\s*([\d,]+)", reason)
+    if not m or (state.get("main_range") or {}).get("r93"):
+        return None
+    last = _last_closed(market["klines"]["1d"])
+    if not last or state.get("last_recompute_bar") != bar_date(last):
+        return None
+    anchor = m.group(1)
+    old = re.search(r"主區間\s*([\d,]+)\s*[–-]\s*([\d,]+)", str(state.get("origin") or ""))
+    info = {"anchor": anchor, "old_range": [old.group(1), old.group(2)] if old else None}
+    return f"日線收盤跌破 {anchor} 且沒收回，短線區間已重畫。", info
+
+
 def batch_levels_text(rng: dict) -> str:
     """列出尚未寫在主區間裡的分批層；最後一層若就是下沿，寫「與下沿」。"""
     lo = rng["low"]
@@ -2232,6 +2248,8 @@ def render_btc_short(now: datetime, market: dict, rng: dict, check: dict, ma_d: 
     macd = macd_voice(macd_d, macd_4, "btc") + r_post
     probe = probe_voice(check)
     head = f"現價 {fmt_px(price)}，{time_s}，"
+    if check.get("_anchor_depart"):
+        head += check["_anchor_depart"]
     if st == "no_range":
         body = (
             head + "還在急跌，先等日線長下影收回，或連續至少 3 根日線橫盤、最後一根不再創新低，再定區間；"
@@ -2474,6 +2492,12 @@ def key_levels_voice(rng: dict, st: str, check: dict | None = None) -> str:
 
 
 def short_direction_voice(st: str, check: dict) -> str:
+    if (check or {}).get("_anchor_depart"):
+        return check["_anchor_depart"] + _short_direction_voice_base(st, check)
+    return _short_direction_voice_base(st, check)
+
+
+def _short_direction_voice_base(st: str, check: dict) -> str:
     if (check or {}).get("_r93") and st in ("lower", "mid", "upper_half", "upper", "risk_open"):
         us = "比特幣這一段跟著美股走，美股休市或消息拉起來的反彈不當趨勢起點。"
         nh = "就算回到上沿或短暫創新高，也不轉重倉多。"
@@ -2788,6 +2812,10 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
     if not rs["ok"]:
         print(f"[規則] {rs['flag']}：程式同步到 {RULES_REVISION}，rules.md 現在 hash {str(rs.get('sha256_now'))[:12]}、修改時間 {rs.get('mtime_now')}",
               file=sys.stderr)
+    _adv = anchor_depart_voice(state, market)
+    if _adv:
+        check["_anchor_depart"] = _adv[0]
+        check["_anchor_depart_info"] = _adv[1]
     btc_txt = render_btc_short(now, market, rng, check, ma_d, ma_w, macd_d, macd_4, state["scenarios"], rv=rv, macd_w=macd_w)
     rules_errs = rules_sentence_errors(btc_txt, rv)
     report_txt = render_report(now, market, rng, check, ma_d, macd_d, macd_4)
