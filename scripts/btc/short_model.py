@@ -77,7 +77,10 @@ R93_BREAK_CONFIRM = 2        # 四小時實體收破：連續 2 根已收 4h 收
 R93_RECLAIM_LOOK = 6         # 最近 6 根 4h 內收破過又站回＝插針
 R94_MIN_DAYS = 10            # R94「震盪很久」的暫定下限：框成立後至少 10 根已收日線（待 Manager 確認）
 R95_RALLY_PCT = 0.03         # R95：近兩天 4h 低點起漲 3% 以上才檢查是不是休市反彈
-R95_PUMP_PCT = 0.025         # R95：單根 4h 漲 2.5% 以上且實體是前 30 根中位數 2 倍以上＝消息急拉的代理
+R95_PUMP_PCT = 0.025         # R95：單根 4h 漲 2.5% 以上且實體是前 30 根中位數 2 倍以上＝單根急拉（只看量價，不推論消息）
+R95_DEEP_DROP_PCT = 0.06     # R95：急拉前 12 根 4h 從高點跌 6% 以上＝大跌後的跌深反彈，不說成急拉
+R95_RUNUP_PCT = 0.04         # R95：急拉前 6 根 4h 已經漲 4% 以上＝連漲後再急拉
+R95_NEWS_HOURS = 12          # R95：只有資料裡真的有新聞／事件欄位、而且在 12 小時內，才寫消息面
 INIT_RECOMPUTE_BAR = "2026-11-26"  # R93 盒子在 11/26 重畫，框成立日（台北日期）
 
 # 規則庫同步點（2026-11-23：R79–R92 與既有規則補丁）。每次執行都比對 rules.md 的 hash，
@@ -208,7 +211,26 @@ def _bitstamp_step(interval: str) -> int:
     return {"1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}[interval]
 
 
+def _bitstamp_weekly(limit: int, now_ms: int) -> list[dict]:
+    """Bitstamp 沒有週線（step 604800 會回 400）：用日線合成週一 00:00 UTC 起算的週線，和幣安週線同一個切法。"""
+    days = _fetch_bitstamp("1d", 1000, now_ms)
+    weeks: dict[int, list[dict]] = {}
+    for r in days:
+        d = datetime.fromtimestamp(r["open_time"] / 1000, UTC)
+        wk = int((d - timedelta(days=d.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+        weeks.setdefault(wk, []).append(r)
+    rows = []
+    for wk in sorted(weeks):
+        g = weeks[wk]
+        close_ms = wk + 7 * 86400 * 1000 - 1
+        rows.append(_bar(wk, g[0]["open"], max(x["high"] for x in g), min(x["low"] for x in g), g[-1]["close"],
+                         sum(x["volume"] for x in g), close_ms, 0.0, now_ms))
+    return rows[-limit:]
+
+
 def _fetch_bitstamp(interval: str, limit: int, now_ms: int) -> list[dict]:
+    if interval == "1w":
+        return _bitstamp_weekly(limit, now_ms)
     step = _bitstamp_step(interval)
     url = f"{BITSTAMP_OHLC}?step={step}&limit={min(limit, 1000)}"
     payload = _http_json(url)
@@ -264,9 +286,14 @@ def fetch_market(limit_4h: int = 500, limit_1d: int = 400, limit_1w: int = 200, 
         d1 = _fetch_bitstamp("1d", limit_1d, now_ms)
         h4 = _fetch_bitstamp("4h", limit_4h, now_ms)
         w1 = _fetch_bitstamp("1w", min(limit_1w, 1000), now_ms)
+        try:
+            h1 = _fetch_bitstamp("1h", 200, now_ms)
+        except Exception as e:
+            h1 = []
+            errors.append(f"bitstamp 1h: {type(e).__name__}: {e}")
         px = h4[-1]["close"] if h4 else d1[-1]["close"]
-        return {"source": "bitstamp_spot", "source_note": "Bitstamp 現貨 BTCUSD ohlc（幣安與 OKX 被擋）",
-                "klines": {"4h": h4, "1d": d1, "1w": w1}, "price": px, "errors": errors}
+        return {"source": "bitstamp_spot", "source_note": "Bitstamp 現貨 BTCUSD ohlc（幣安與 OKX 被擋；週線由日線合成）",
+                "klines": {"4h": h4, "1d": d1, "1w": w1, "1h": h1}, "price": px, "errors": errors}
     except Exception as e:
         errors.append(f"bitstamp: {type(e).__name__}: {e}")
         raise RuntimeError("所有現貨 K 線來源都失敗：" + " | ".join(errors))
@@ -1432,15 +1459,43 @@ def _us_session_between(t0: datetime, t1: datetime) -> bool:
     return False
 
 
+def _us_news_events(now: datetime, market: dict) -> list[dict]:
+    """資料裡真的有的新聞／事件欄位（market["news"] 或 market["events_news"]，每筆要有 title 和時間）。
+    目前抓盤沒有這個來源，所以通常是空的；空的就不寫消息面。"""
+    raw = market.get("news") or market.get("events_news") or []
+    out = []
+    for e in raw if isinstance(raw, list) else []:
+        if not isinstance(e, dict) or not str(e.get("title") or "").strip():
+            continue
+        t = e.get("time") or e.get("published_at")
+        try:
+            dt = datetime.fromisoformat(str(t))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=TAIPEI)
+        except Exception:
+            continue
+        if timedelta(0) <= now - dt <= timedelta(hours=R95_NEWS_HOURS):
+            out.append({"title": str(e["title"]).strip(), "time": dt.isoformat(), "source": e.get("source")})
+    return out
+
+
 def us_filter_view(now: datetime, market: dict) -> dict:
-    """R95：比特幣短線跟著美股走。休市時走出來的拉升、或單根消息急拉，都不當趨勢起點。
+    """R95：比特幣短線跟著美股走。休市時走出來的拉升、或單根急拉，都不當趨勢起點。
     closed_rally：近兩天 4h 低點起漲 R95_RALLY_PCT 以上，而且從低點到現在美股都還沒開過盤。
-    pump：最近 3 根已收 4h 有一根漲 R95_PUMP_PCT 以上、實體是前 30 根中位數 2 倍以上（消息急拉的代理，不讀新聞）。"""
-    out = {"open_now": _us_open_at(now), "holiday_today": False, "closed_rally": False, "pump": False}
+    pump：最近 3 根已收 4h 有一根漲 R95_PUMP_PCT 以上、實體是前 30 根中位數 2 倍以上。
+    move_kind 依前後文判斷這波是什麼（2026-12-07 改）：
+      deep_rebound：急拉前 12 根從高點跌了 R95_DEEP_DROP_PCT 以上＝大跌後單根跌深反彈；
+      runup_spike：急拉前 6 根已經漲 R95_RUNUP_PCT 以上＝連漲後再急拉；
+      spike：前面沒大跌也沒連漲的單根急拉；
+      closed_rally / closed_rebound：美股休市時拉上來（低點前跌深就是休市時的跌深反彈）；
+      news：只有資料裡真的有新聞／事件欄位時才用，否則一律不寫消息造成。"""
+    out = {"open_now": _us_open_at(now), "holiday_today": False, "closed_rally": False, "pump": False,
+           "move_kind": None, "news": []}
     if NEW_YORK is not None:
         out["holiday_today"] = now.astimezone(NEW_YORK).strftime("%Y-%m-%d") in US_HOLIDAYS
     c4 = closed_bars(market["klines"].get("4h") or [])
     price = float(market["price"])
+    closed_prior_drop = 0.0
     if len(c4) >= 12:
         look = c4[-12:]
         low_bar = min(look, key=lambda r: r["low"])
@@ -1449,14 +1504,79 @@ def us_filter_view(now: datetime, market: dict) -> dict:
         if rise >= R95_RALLY_PCT:
             t0 = taipei_of(low_bar["open_time"])
             out["closed_rally"] = not _us_session_between(t0, now)
+            li = len(c4) - 12 + look.index(low_bar)
+            before = c4[max(0, li - 12):li + 1]
+            hi = max(r["high"] for r in before) if before else 0.0
+            closed_prior_drop = 1.0 - low_bar["low"] / hi if hi else 0.0
+            out["closed_prior_drop"] = round(closed_prior_drop, 4)
+    pump_info = None
     if len(c4) >= 33:
         bodies = [abs(r["close"] - r["open"]) for r in c4[-33:-3]]
         med = statistics.median(bodies) if bodies else 0.0
-        for r in c4[-3:]:
+        for k in range(len(c4) - 3, len(c4)):
+            r = c4[k]
             if r["open"] and (r["close"] / r["open"] - 1.0) >= R95_PUMP_PCT and med and abs(r["close"] - r["open"]) >= 2 * med:
                 out["pump"] = True
+                prev12 = c4[max(0, k - 12):k]
+                prev6 = c4[max(0, k - 6):k]
+                hi = max(x["high"] for x in prev12) if prev12 else r["open"]
+                lo = min([x["low"] for x in c4[max(0, k - 3):k + 1]])
+                drop = 1.0 - lo / hi if hi else 0.0
+                runup = (r["open"] / prev6[0]["open"] - 1.0) if prev6 and prev6[0]["open"] else 0.0
+                after = c4[k + 1:]
+                mid = (r["open"] + r["close"]) / 2.0
+                if not after:
+                    follow = "just_closed"
+                elif after[-1]["close"] < mid:
+                    follow = "faded"
+                elif after[-1]["close"] > r["close"]:
+                    follow = "extended"
+                else:
+                    follow = "held"
+                recover = (r["close"] - lo) / (hi - lo) if hi > lo else 0.0
+                pump_info = {"bar": taipei_of(r["open_time"]).strftime("%m/%d %H:%M"),
+                             "prior_drop": round(drop, 4), "prior_runup": round(runup, 4),
+                             "follow": follow, "recover_frac": round(recover, 3)}
+    if pump_info:
+        out["pump_info"] = pump_info
+    out["news"] = _us_news_events(now, market)
+    if out["news"]:
+        out["move_kind"] = "news"
+    elif pump_info and pump_info["prior_drop"] >= R95_DEEP_DROP_PCT:
+        out["move_kind"] = "deep_rebound"
+    elif out["closed_rally"]:
+        out["move_kind"] = "closed_rebound" if closed_prior_drop >= R95_DEEP_DROP_PCT else "closed_rally"
+    elif pump_info and pump_info["prior_runup"] >= R95_RUNUP_PCT:
+        out["move_kind"] = "runup_spike"
+    elif pump_info:
+        out["move_kind"] = "spike"
     out["no_trend_start"] = bool(out["closed_rally"] or out["pump"])
     return out
+
+
+def us_move_phrase(us: dict) -> str | None:
+    """依 us_filter_view 的前後文描述這波是什麼；不寫數字，避免和價位重複。沒有新聞欄位就不提消息。"""
+    kind = (us or {}).get("move_kind")
+    pi = (us or {}).get("pump_info") or {}
+    follow = pi.get("follow")
+    if kind == "news":
+        return "這波有消息面推動"
+    if kind == "deep_rebound":
+        part = "只收回前面跌幅的一小段" if (pi.get("recover_frac") or 0) < 0.5 else "已經收回前面一半以上的跌幅"
+        tail = {"faded": "，後面幾根又吐回去了", "held": "，後面還在整理", "extended": "，後面有續漲但還沒走出底部"}.get(follow, "")
+        return "這波是前面大跌之後、單根四小時的跌深反彈，" + part + tail
+    if kind == "closed_rebound":
+        return "這波是前面跌深之後、在美股休市時彈上來的"
+    if kind == "closed_rally":
+        return "這波是美股休市時拉上來的"
+    if kind == "runup_spike":
+        tail = "，後面幾根已經吐回一半以上" if follow == "faded" else ""
+        return "這波是連漲幾根之後再一根急拉，位置偏追高" + tail
+    if kind == "spike":
+        tail = {"faded": "，後面幾根已經吐回一半以上", "held": "，後面還沒走出連續上漲",
+                "extended": "，後面有跟上但還只是幾根四小時"}.get(follow, "")
+        return "這波是單根四小時急拉上來的" + tail
+    return None
 
 
 def r94_view(cd1: list[dict], rng: dict | None, ma_d: dict | None, birth: str | None) -> dict:
@@ -1578,13 +1698,14 @@ def rules_candidates(st: str, rv: dict | None, check: dict, rng: dict | None,
         out.append((2, "pre", "R80", "大週期還在牛市，下沿跌破先當假的看，不追空。"))
     elif st == "mid" and reg.get("kind") == "range":
         out.append((2, "pre", "R87", "區間還在震盪，不要來回做；高倍要等日線完全脫離區間再追。"))
-    # R95：跟著美股走；休市或消息急拉不當趨勢起點
+    # R95：跟著美股走；休市拉升、單根急拉、跌深反彈都不當趨勢起點（2026-12-07：依走勢前後文描述，不憑空說消息）
     if r93 or us.get("no_trend_start"):
-        if us.get("no_trend_start") and st in ("upper", "upper_half", "mid", "stand_firm", "stand_firm_retest", "reclaim_pending"):
-            why = "美股休市時拉上來的" if us.get("closed_rally") else "消息急拉上來的"
-            out.append((1.5, "pre", "R95", f"這一段比特幣沒有自己的態度，跟著美股走；這波是{why}，先不當趨勢起點，等美股開盤再定性。"))
+        why = us_move_phrase(us) if us.get("no_trend_start") else None
+        if why and st in ("upper", "upper_half", "mid", "stand_firm", "stand_firm_retest", "reclaim_pending"):
+            judge = "跌深反彈不等於止跌" if us.get("move_kind") in ("deep_rebound", "closed_rebound") else "先不追"
+            out.append((1.5, "pre", "R95", f"這一段比特幣沒有自己的態度，跟著美股走；{why}，{judge}，先不當趨勢起點，等美股開盤再定性。"))
         elif st in ("lower", "mid", "upper_half", "upper", "risk_open"):
-            tail = "美股開盤走弱時，先保護反彈單。" if st in ("upper_half", "upper") else "美股休市或消息拉起來的反彈，都不當趨勢起點。"
+            tail = "美股開盤走弱時，先保護反彈單。" if st in ("upper_half", "upper") else "美股休市時的拉升、單根急拉或跌深後的反彈，都不當趨勢起點。"
             out.append((2.5, "pre", "R95", "這一段比特幣沒有自己的態度，跟著美股走，" + tail))
     # R25 補丁：已經大跌約 11% 不再追空
     if dump.get("on") and st in ("invalid", "lower", "stand_firm_lost", "no_range", "risk_open"):
@@ -2499,7 +2620,7 @@ def short_direction_voice(st: str, check: dict) -> str:
 
 def _short_direction_voice_base(st: str, check: dict) -> str:
     if (check or {}).get("_r93") and st in ("lower", "mid", "upper_half", "upper", "risk_open"):
-        us = "比特幣這一段跟著美股走，美股休市或消息拉起來的反彈不當趨勢起點。"
+        us = "比特幣這一段跟著美股走，美股休市時的拉升、單根急拉或跌深後的反彈，都不當趨勢起點。"
         nh = "就算回到上沿或短暫創新高，也不轉重倉多。"
         if st == "risk_open" and (check or {}).get("_below_anchor"):
             deep_ = (check or {}).get("_deep_anchor")
@@ -2719,7 +2840,7 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
             check["position"] = "upper_zone"
         check["reason_text"] = (f"日線收盤 {fmt_px(_gate['close'], 1)} 由下往上收回 {fmt_px(_gate['level'])}，"
                                 f"但大週期還在熊市、連續收在上方只有 {_gate['closes_above']} 根，算收回還沒確認，主區間先不重算")
-    # R95：美股休市或消息急拉打出來的往上事件，不當趨勢起點，主區間先不往上重算
+    # R95：美股休市拉升、單根急拉或跌深反彈打出來的往上事件，不當趨勢起點，主區間先不往上重算
     _ups = {"reclaim_overhead", "depart_above", "stand_firm"}
     if (not force_recompute and not _gate and check["us_filter"].get("no_trend_start")
             and any(e.get("type") in _ups for e in check.get("events") or [])
@@ -2732,7 +2853,10 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
         check["stand_firm"] = {**check["stand_firm"], "ok": False}
         if check.get("position") == "above":
             check["position"] = "upper_zone"
-        check["reason_text"] = "往上的事件發生在美股休市或消息急拉，先不當趨勢起點，主區間先不往上重算"
+        _kind_txt = {"news": "有消息面推動的拉升", "deep_rebound": "大跌後的單根跌深反彈",
+                     "closed_rebound": "美股休市時的跌深反彈", "closed_rally": "美股休市時的拉升",
+                     "runup_spike": "連漲後的單根急拉", "spike": "單根急拉"}.get(check["us_filter"].get("move_kind"), "美股休市時的拉升或單根急拉")
+        check["reason_text"] = f"往上的事件來自{_kind_txt}，先不當趨勢起點，主區間先不往上重算"
     if force_recompute or check["recompute"]:
         reason = check["reason_text"] if check["recompute"] else "手動強制重算"
         ev_types = {e.get("type") for e in check.get("events") or []}
