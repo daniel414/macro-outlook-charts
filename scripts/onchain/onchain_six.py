@@ -65,16 +65,18 @@ def text(A, price, M, now, D):
     pos += ("；下面依序是" + "、".join(n for n, _ in sup) + "。") if sup else "。"
     L += [SEP, "【成本帶與關鍵價位】", pos,
           "・上方壓力：" + "｜".join(f"{n} {n0(x)}" for n, x in lv if x > p),
-          "・下方支撐：" + "｜".join(f"{n} {n0(x)}" for n, x in lv if x < p)]
+          "・下方支撐：" + ("｜".join(f"{n} {n0(x)}" for n, x in lv if x < p) if below else "四條成本線都在現價上方，下面只剩前面提到的這輪低點。")]
     # 指標一覽
     rz = risk_zone(v["RISK"])[1]; avrow = {k: v[k] for k in ("AVm2", "AVm15", "AVm1", "AVp1", "AVp15", "AVp2")}; avz = av_zone(v["AVIV"], avrow)[1]
     psip_d = D["PSIP"].dropna().index[-1]
     sm = v["STHMVRV"]
     smpos = "低於長期平均下方兩個標準差" if sm < v["SMm2"] else "低於長期平均下方一個標準差" if sm < v["SMm1"] else "低於長期平均" if sm < v["SMmean"] else "高於長期平均"
+    sm_txt = f"{sm:.2f}"; aviv_txt = f"{v['AVIV']:.2f}"
+    aviv_head = f"{aviv_txt}，落在{avz}區" if aviv_txt != sm_txt else f"與 STH MVRV 同在{avz}區"
     L += [SEP, "【指標一覽】", f"・資料日：{md(t)}",
           f"・短期持有者偏離度｜振盪值 {v['BBz']:.2f}，" + ("已經掉進超賣區，短線賣壓偏重，但超賣可以維持一段時間，不等於馬上見底" if v["BBz"] <= -1 else "還沒到超賣區，還沒出現典型的投降訊號" if v["BBz"] < 1 else "在過熱區")
-          + f"；STH MVRV {sm:.2f}，{smpos}。",
-          f"・AVIV 溫度｜{v['AVIV']:.2f}，落在{avz}區" + ("，還沒進便宜區。" if avz == "中性" and v["AVIV"] < 1 else "。"),
+          + f"；STH MVRV {sm_txt}，{smpos}。",
+          f"・AVIV 溫度｜{aviv_head}" + ("，還沒進便宜區。" if avz == "中性" and v["AVIV"] < 1 else "。"),
           f"・風險指標｜{v['RISK']:.2f}，屬於{rz}區" + ("，跨週期看估值不貴，但低檔可以待很久。" if v["RISK"] < 0.4 else "。"),
           f"・MVRV Z｜{v['MVRVZ']:.2f}，" + ("已經跌破 0，過去三輪熊市底部也都跌到 0 下面。" if v["MVRVZ"] < 0 else "還在 0 上面，過去三輪熊市底部都跌到 0 下面。"),
           f"・獲利供給占比｜{md(psip_d)} 是 {v['PSIP']:.1f}%，" + ("已經跌破五成，過去這是週期底部區常見的訊號。" if v["PSIP"] < 50 else "還在五成上面，全市場還沒痛到過去熊市底部的程度。")
@@ -97,7 +99,7 @@ def text(A, price, M, now, D):
     w = M.get("window"); mt = M.get("meeting")
     J.append("・時間上或許已經接近尾聲，價格卻不一定到底" + (f"，弱勢窗口還開到 {w}" if w else "") + (f"，{mt}的利率會議是下一個關口" if mt else "") + "。")
     J.append("・怎麼做：不追多，長線只用現貨分批，不一次做滿；反彈先看成更低的高點，不急著當成底部。")
-    J.append("・什麼情況代表看錯：週線收盤重新站回短期持有者成本並守住，偏空這套就要重估；週線或月線收盤跌破這輪低點，就改看已實現價格和長期持有者成本那一帶。")
+    J.append("・什麼情況代表看錯：週線收盤重新站回短期持有者成本並守住，偏空這套就要重估；" + ("週線或月線收盤跌破這輪低點，就改看已實現價格和長期持有者成本那一帶。" if min(v["RP"], v["LTHRP"]) < p else "週線或月線收盤跌破這輪低點，底部就作廢；已實現價格和長期持有者成本都在現價上方當壓力，下面沒有成本線撐著。"))
     L += [SEP, "【週期判斷】"] + J
     return "\n".join(L) + "\n", dict(risk_zone=rz, aviv_zone=avz)
 
