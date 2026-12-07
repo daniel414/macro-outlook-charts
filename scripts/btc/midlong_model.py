@@ -256,20 +256,41 @@ def fetch_market(limit_1d=1000, limit_1w=500, limit_1m=200) -> dict:
     except Exception as e:
         errors.append(f"okx: {type(e).__name__}: {e}")
     try:
-        # Bitstamp 無月線，日／週後用日線合成月線
-        step_d, step_w = 86400, 604800
-        def bs(step, limit):
-            url = f"{BITSTAMP_OHLC}?step={step}&limit={min(limit, 1000)}"
-            data = (_http_json(url).get("data") or {}).get("ohlc") or []
-            rows = []
-            for k in data:
-                ts = int(k["timestamp"]) * 1000
-                rows.append(_bar(ts, k["open"], k["high"], k["low"], k["close"], k["volume"],
-                                 ts + step * 1000 - 1, now_ms))
-            rows.sort(key=lambda r: r["open_time"])
-            return rows
-        d1, w1 = bs(step_d, limit_1d), bs(step_w, min(limit_1w, 1000))
-        m1 = _monthly_from_daily(d1, now_ms)
+        # Bitstamp 沒有週線（step 604800 回 400）也沒有月線：日線往前分頁抓，再合成週線（週一 00:00 UTC 起算，和幣安同切法）與月線
+        def bs_daily(days_needed):
+            rows_by_ts, end = {}, None
+            while len(rows_by_ts) < days_needed:
+                url = f"{BITSTAMP_OHLC}?step=86400&limit=1000" + (f"&end={end}" if end else "")
+                data = (_http_json(url).get("data") or {}).get("ohlc") or []
+                if not data:
+                    break
+                for k in data:
+                    ts = int(k["timestamp"]) * 1000
+                    rows_by_ts[ts] = _bar(ts, k["open"], k["high"], k["low"], k["close"], k["volume"],
+                                          ts + 86400 * 1000 - 1, now_ms)
+                nend = int(data[0]["timestamp"]) - 1
+                if end is not None and nend >= end:
+                    break
+                end = nend
+                if len(data) < 1000:
+                    break
+            return [rows_by_ts[t] for t in sorted(rows_by_ts)]
+        def weekly_from_daily(days):
+            weeks: dict[int, list[dict]] = {}
+            for r in days:
+                d = datetime.fromtimestamp(r["open_time"] / 1000, UTC)
+                wk = int((d - timedelta(days=d.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+                weeks.setdefault(wk, []).append(r)
+            out = []
+            for wk in sorted(weeks):
+                g = weeks[wk]
+                out.append(_bar(wk, g[0]["open"], max(x["high"] for x in g), min(x["low"] for x in g),
+                                g[-1]["close"], sum(x["volume"] for x in g), wk + 7 * 86400 * 1000 - 1, now_ms))
+            return out
+        full = bs_daily(max(limit_1d, limit_1w * 7, limit_1m * 31))
+        d1 = full[-limit_1d:]
+        w1 = weekly_from_daily(full)[-limit_1w:]
+        m1 = _monthly_from_daily(full, now_ms)[-limit_1m:]
         return {"source": "bitstamp_spot", "klines": {"1d": d1, "1w": w1, "1M": m1},
                 "price": d1[-1]["close"], "errors": errors, "fetched_at": now_tp().isoformat()}
     except Exception as e:
@@ -761,6 +782,13 @@ def kline_state(market: dict, onchain: dict, short: dict) -> dict:
 # ---------------------------------------------------------------------------
 # 組句
 # ---------------------------------------------------------------------------
+def _broken_low_tail(st: dict, head: str) -> str:
+    """低點被收盤跌破後往下看哪裡：現價已在長期持有者成本下面時，成本線在上方是壓力，不能再寫成下面的支撐。"""
+    if st.get("lth") and st.get("price") is not None and st["price"] < st["lth"]:
+        return head + "，長期持有者成本已經在上方變成壓力，下面沒有成本線撐著。"
+    return head + "，下面改看長期持有者成本。"
+
+
 def sth_dev_phrase(z) -> str:
     """短期持有者偏離度（與鏈上週期報告同一說法），依振盪值狀態產生；不寫布林線與價位。"""
     if z is None:
@@ -935,7 +963,9 @@ def long_text(st: dict, macro: dict) -> str:
     elif st.get("below_tmm"):
         midb.append("現在還沒站穩市場均價。")
     if st.get("lth"):
-        if st.get("lth_sopr") is not None and st["lth_sopr"] <= 1.05:
+        if st["price"] < st["lth"]:
+            midb.append(f"長期持有者成本在 {n0(st['lth'])}，現價已經跌到它下面，它現在反而是上方的壓力。")
+        elif st.get("lth_sopr") is not None and st["lth_sopr"] <= 1.05:
             midb.append(f"長期持有者成本在 {n0(st['lth'])}，賣出已接近損益兩平。")
         else:
             midb.append(f"長期持有者成本在 {n0(st['lth'])}。")
@@ -949,7 +979,7 @@ def long_text(st: dict, macro: dict) -> str:
     act = []
     act.append("長線只用現貨分批，不要一次做滿。")
     act.append("先看這個低點能否守住，再等站回短期成本和市場均價。")
-    act.append("月線或週線收盤跌破這個低點，底部就作廢，下面改看長期持有者成本。")
+    act.append(_broken_low_tail(st, "月線或週線收盤跌破這個低點，底部就作廢"))
     p3 = "".join(act)
     return p1 + "\n\n" + p2 + "\n\n" + p3
 
@@ -1174,7 +1204,10 @@ def long_text_macro(st: dict, macro: dict, cal: dict) -> str:
         midb.append(f"圖上這輪低點落在 {_cd.year}/{_cd.month}/{_cd.day}。" if _cd else "圖上這輪低點還在。")
     midb.append("鏈上還沒走到過去幾輪那種重置")
     if st.get("lth"):
-        midb.append(f"，長期持有者成本在 {n0(st['lth'])}，還沒測到。")
+        if st["price"] < st["lth"]:
+            midb.append(f"，長期持有者成本在 {n0(st['lth'])}，現價已經跌到它下面，它現在反而是上方的壓力。")
+        else:
+            midb.append(f"，長期持有者成本在 {n0(st['lth'])}，還沒測到。")
     else:
         midb.append("。")
     if macro.get("fresh") and macro.get("dxy_new_high"):
@@ -1196,13 +1229,13 @@ def long_text_macro(st: dict, macro: dict, cal: dict) -> str:
 
     act = ["長線只用現貨分批，不要一次做滿。"]
     if st.get("cycle_low_broken"):
-        act.append("週線或月線已經收盤跌破這個低點，底部作廢，下面改看長期持有者成本。")
+        act.append(_broken_low_tail(st, "週線或月線已經收盤跌破這個低點，底部作廢"))
     else:
         if cal.get("window_open") and cal.get("window_label"):
             act.append(f"先看這個低點在 {cal['window_label']}以前能否守住；守住的話，明年就先把它當成較高的低點來看。")
         else:
             act.append("弱勢窗口已經過了，這個低點若還守住，就先把它當成較高的低點來看。")
-        act.append("週線或月線收盤跌破這個低點，底部就作廢，下面改看長期持有者成本。")
+        act.append(_broken_low_tail(st, "週線或月線收盤跌破這個低點，底部就作廢"))
     p3 = "".join(act)
     return p1 + "\n\n" + p2 + "\n\n" + p3
 
