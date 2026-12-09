@@ -378,8 +378,8 @@ def fmt_time(dt: datetime) -> str:
 
 
 def fmt_time_text(dt: datetime) -> str:
-    """對外文案：11/17 08:38 (UTC+8)，不含來源。（UTC+8）是唯一允許的括號，檢查會先排除。"""
-    return f"{dt.month}/{dt.day} {dt.strftime('%H:%M')} (UTC+8)"
+    """對外文案：月/日補零，例如 12/09 06:32 (UTC+8)，不含來源。（UTC+8）是唯一允許的括號，檢查會先排除。"""
+    return f"{dt.month:02d}/{dt.day:02d} {dt.strftime('%H:%M')} (UTC+8)"
 
 
 def closed_bars(rows: list[dict]) -> list[dict]:
