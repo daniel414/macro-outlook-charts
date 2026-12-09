@@ -43,7 +43,7 @@ def text(A, price, M, now, D):
     if p < v["BBcool"] and p < sup_lo: regime = "熊市延續的弱勢期"
     elif v["AVIV"] < 1: regime = "熊市後段的修復期"
     else: regime = "底部之後的新上升段初期"
-    L = ["BTC 鏈上週期", f"{now:%Y.%m.%d} 台北時間 {now:%H:%M}｜BTC {n0(p)}", "", f"目前週期位置：{regime}。", SEP, "【週期時間】",
+    L = ["BTC 鏈上週期", f"{now:%Y.%m.%d} {now:%H:%M} (UTC+8)｜BTC {n0(p)}", "", f"目前週期位置：{regime}。", SEP, "【週期時間】",
          f"・前高在 {ymd(c['top'])} 的 {n0(c['topP'])}，到今天 {c['days']} 天。過去三輪的底都落在前高後 {min(x['days'] for x in past)}～{max(x['days'] for x in past)} 天，"
          + "、".join(f"{x['bot'].year} 年那次跌了 {x['dd']*100:.0f}%" for x in past) + "。",
          f"・這輪目前的低點是 {ymd(c['low'])} 的 {n0(c['lowP'])}，離前高 {c['lowdays']} 天，跌了 {c['dd']*100:.0f}%。", SEP, "【底部深度比較】",
@@ -72,6 +72,13 @@ def text(A, price, M, now, D):
     sm = v["STHMVRV"]
     smpos = "低於長期平均下方兩個標準差" if sm < v["SMm2"] else "低於長期平均下方一個標準差" if sm < v["SMm1"] else "低於長期平均" if sm < v["SMmean"] else "高於長期平均"
     sm_txt = f"{sm:.2f}"; aviv_txt = f"{v['AVIV']:.2f}"
+    # 2026-12-08：AVIV 兩位小數若和前文「過去三輪」的 NUPL／LTH MVRV 撞號，全文數字重複自檢會擋下發布；
+    # 這時 AVIV 改寫三位小數（仍是同一個值），不省略數字。
+    _prev_nums = {f"{x[k]:.2f}" for x in past for k in ("nupl", "lthm")} | {f"{c['nupl']:.2f}", f"{c['lthm']:.2f}", f"{v['LTHSOPR']:.2f}"}
+    if aviv_txt != sm_txt and aviv_txt in _prev_nums:
+        for _nd in (3, 4):
+            _cand = f"{v['AVIV']:.{_nd}f}"
+            if _cand not in _prev_nums and _cand != sm_txt: aviv_txt = _cand; break
     aviv_head = f"{aviv_txt}，落在{avz}區" if aviv_txt != sm_txt else f"與 STH MVRV 同在{avz}區"
     L += [SEP, "【指標一覽】", f"・資料日：{md(t)}",
           f"・短期持有者偏離度｜振盪值 {v['BBz']:.2f}，" + ("已經掉進超賣區，短線賣壓偏重，但超賣可以維持一段時間，不等於馬上見底" if v["BBz"] <= -1 else "還沒到超賣區，還沒出現典型的投降訊號" if v["BBz"] < 1 else "在過熱區")
@@ -204,7 +211,7 @@ def charts(D, A, H, outdir, now, price):
         f.text(.93, .955, f"資料日 {dd:%Y.%m.%d}", ha="right", fontsize=13, color="#a3a3a3")
         p = os.path.join(outdir, name); f.savefig(p); plt.close(f); paths.append(p)
     f = plt.figure(figsize=(32, 30), dpi=100)
-    f.text(.03, .985, f"BTC 鏈上週期　{now:%Y.%m.%d} 台北時間 {now:%H:%M}｜BTC {price:,.0f}", fontsize=34, fontweight="bold", va="top")
+    f.text(.03, .985, f"BTC 鏈上週期　{now:%Y.%m.%d} {now:%H:%M} (UTC+8)｜BTC {price:,.0f}", fontsize=34, fontweight="bold", va="top")
     f.text(.97, .985, f"資料日 {dd:%Y.%m.%d}", fontsize=18, color="#a3a3a3", va="top", ha="right")
     G = f.add_gridspec(4, 2, height_ratios=[1.5, 1, 1, 1], left=.045, right=.965, top=.95, bottom=.025, hspace=.16, wspace=.12)
     for r, (L, R) in enumerate([(d_cost, d_price_risk), (d_sth, d_risk), (d_psip, d_aviv), (d_sthnupl, d_mvrvz)]):
@@ -221,14 +228,21 @@ def charts(D, A, H, outdir, now, price):
 
 
 def check_all(T):
+    # 2026-12-08：標題列「… HH:MM (UTC+8)｜BTC 現價」的現價不是關鍵價位；現價貼近長期持有者成本（差 60 美元內）時，
+    # 「價位重複」會誤擋發布。價位重複只比對內文的價位，其餘檢查仍看全文。
+    hdr = re.search(r"^.*\d{1,2}:\d{2} \(UTC\+8\)｜BTC [\d,]+.*$", T, re.M)
+    body_T = T.replace(hdr.group(0), "", 1) if hdr else T
     errs, warns, prices = S0.check(T)
-    body = re.sub(r"\d{4}\.\d{2}\.\d{2} 台北時間 \d{1,2}:\d{2}", "", T)
+    body_errs = S0.check(body_T)[0]
+    errs = [e for e in errs if not e.startswith("價位重複：") or e in body_errs]
+    body = re.sub(r"\d{4}\.\d{2}\.\d{2} \d{1,2}:\d{2} \(UTC\+8\)", "", T)
     body = re.sub(r"\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}|\d{4} 年|\d+ 月|\d+ 日|\d+ 年期|MA\d+|30 日均值|30 天|60 天|\d+～\d+ 天|\d+ 天", "", body)
     nums = re.findall(r"(?<![\d.])[+\-]?\d+(?:[.,]\d+)*%?", body)
     norm = [x.lstrip("+") for x in nums]
     dup = sorted({x for x in norm if norm.count(x) > 1 and x not in ("0", "1", "2", "3")})
     if dup: errs.append("全文數字重複：" + ",".join(dup))
-    if re.search(r"[（(][^）)]*[）)]", T): errs.append("有括號備註：" + ",".join(re.findall(r"[（(][^）)]*[）)]", T)))
+    T_nb = T.replace("(UTC+8)", "")   # (UTC+8) 是唯一允許的括號
+    if re.search(r"[（(][^）)]*[）)]", T_nb): errs.append("有括號備註：" + ",".join(re.findall(r"[（(][^）)]*[）)]", T_nb)))
     for name, pat in [("獲利供給沒跌破五成", r"五成"), ("長期持有者還沒虧損／投降", r"長期持有者[^。；]*(虧損|投降|賠錢|獲利|利潤)|投降"),
                       ("價格在短期持有者成本下面", r"(短期持有者成本|掉回)[^。；｜]*下面")]:
         n = len(re.findall(pat, T))

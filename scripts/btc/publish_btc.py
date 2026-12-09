@@ -221,14 +221,25 @@ def kol_text_slim(m):
         except Exception as e:
             print("kol price skipped:", type(e).__name__, file=sys.stderr)
     c = m["counts"]
-    L = ["BTC 分析師觀點", f"{ts:%Y.%m.%d} 台北時間 {ts:%H:%M}{px}", "", KOL_DIV, "【整體立場】",
+    p1s = bool(m.get("page1_summary"))
+    tline = f"更新 {ts:%m/%d} {ts:%H:%M} (UTC+8){px}" if p1s else f"{ts:%Y.%m.%d} {ts:%H:%M} (UTC+8){px}"
+    L = ["BTC 分析師觀點", tline, "", KOL_DIV, "【整體立場】",
          f"・看多 {c['偏多']}｜中性 {c['中性']}｜看空 {c['偏空']}，本期 {m['n_talk']} 位談到 BTC"]
-    if m.get("common_levels"):
+    if p1s and m.get("overview"):   # 2026-12-09 新版：共同價位與主要分歧改為整體總結（與第一頁一致）
+        # 文字版優先用 overview_text（不含任何數字，價位留在各分析師那一行）；沒有才退回 overview（圖用，含價位）並警告。
+        otxt = (m.get("overview_text") or "").strip()
+        if otxt and re.search(r"\d", otxt):
+            raise RuntimeError("kol slim text blocked: overview_text 含數字，文字版整體總結不可有數字")
+        if not otxt:
+            print("WARN kol text: overview_text 缺，退回 overview（含數字）", file=sys.stderr)
+            otxt = m["overview"]
+        L += ["", KOL_DIV, "【整體總結】", "・" + xh(kfmt(otxt)).strip()]
+    elif m.get("common_levels"):
         L += ["", KOL_DIV, "【共同關注價位】"]
         for x in m["common_levels"]:
             lvl, _, note = x.partition("｜")
             L.append("・" + kfmt(lvl).strip() + ("｜" + xh(kfmt(note)).strip() if note else ""))
-    if m.get("divergence"):
+    if m.get("divergence") and not p1s:
         L += ["", KOL_DIV, "【主要分歧】", "・" + xh(kfmt(m["divergence"])).strip().rstrip("。")]
     L += ["", KOL_DIV, "【各分析師】"]
     for r in m["bull"] + m["bear_neutral"]:
@@ -304,8 +315,8 @@ def _drop_section(text, title_pat):
     return re.sub(r"\n*" + re.escape(DIV) + r"\n" + title_pat + r".*?(?=\n\n" + re.escape(DIV) + r"\n|\Z)", "", text, flags=re.S).rstrip()
 
 def report_when_line(when, px):
-    """2026.11.17 台北時間 07:31｜BTC 65,197 — no (UTC+8)."""
-    return f"{when.strftime('%Y.%m.%d')} 台北時間 {when.strftime('%H:%M')}｜{px}"
+    """2026.11.17 07:31 (UTC+8)｜BTC 65,197（2026-12-09 起時區一律寫 (UTC+8)）。"""
+    return f"{when.strftime('%Y.%m.%d %H:%M')} (UTC+8)｜{px}"
 
 def sync_forecast_header(fc, text):
     """Copy the summary time/price line onto the forecast header."""

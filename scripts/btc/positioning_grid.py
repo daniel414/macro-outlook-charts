@@ -510,7 +510,7 @@ def main():
     nowt = datetime.now(TZ)
     # 標題區完全在 gridspec top=0.88 之上，與單元 head() 分離
     fig.text(0.07, 0.978, "BTC 持倉數據", fontsize=24, fontweight="bold", color=TH["title"], va="top")
-    fig.text(0.93, 0.978, f"{nowt:%Y/%m/%d} 台北時間 {nowt:%H:%M}", fontsize=14, color=TH["muted"], ha="right", va="top")
+    fig.text(0.93, 0.978, f"{nowt:%Y/%m/%d %H:%M} (UTC+8)", fontsize=14, color=TH["muted"], ha="right", va="top")
     fig.text(0.07, 0.935, f"{a.tf} · {a.bars} 根（{a.bars*step/86400:g} 天）· BTC {kl.c.iloc[-1]/1000:.1f}K · 上＝槓桿四層（價→OI→CVD→費率）· 下＝Ahr999 · 非 fapi",
              fontsize=12, color=TH["muted"], va="top")
 

@@ -233,7 +233,7 @@ def text(A, price, M, now):
     elif c["lowdays"] < 120 and (t - c["low"]).days < 60: regime = "熊市後段的探底期"
     elif v["AVIV"] < 1: regime = "熊市後段的修復期"
     else: regime = "底部之後的新上升段初期"
-    L = ["BTC 鏈上週期", f"{now:%Y.%m.%d} 台北時間 {now:%H:%M}｜BTC {n0(p)}", "", f"目前週期位置：{regime}。", SEP, "【週期時間】",
+    L = ["BTC 鏈上週期", f"{now:%Y.%m.%d} {now:%H:%M} (UTC+8)｜BTC {n0(p)}", "", f"目前週期位置：{regime}。", SEP, "【週期時間】",
          f"・前高在 {ymd(c['top'])} 的 {n0(c['topP'])}，到今天 {c['days']} 天。"
          + f"過去三輪的底都落在前高後 {min(x['days'] for x in past)}～{max(x['days'] for x in past)} 天，"
          + "、".join(f"{x['bot'].year} 年那次跌了 {x['dd']*100:.0f}%" for x in past) + "。",
@@ -425,7 +425,7 @@ def charts(D, A, outdir, now, price):
     ov = Image.new("RGB", (w * cols, h * rows + head), (0, 0, 0))
     for i, im in enumerate(ims): ov.paste(im, ((i % cols) * w, head + (i // cols) * h))
     fp = fm.findfont(fm.FontProperties(family=cjk, weight="bold"))
-    ImageDraw.Draw(ov).text((40, 22), f"BTC 鏈上週期　{now:%Y.%m.%d} 台北時間 {now:%H:%M}｜BTC {price:,.0f}", fill=(229, 229, 229), font=ImageFont.truetype(fp, 60))
+    ImageDraw.Draw(ov).text((40, 22), f"BTC 鏈上週期　{now:%Y.%m.%d} {now:%H:%M} (UTC+8)｜BTC {price:,.0f}", fill=(229, 229, 229), font=ImageFont.truetype(fp, 60))
     op = os.path.join(outdir, "00_overview.png"); ov.save(op, optimize=True)
     sm = ov.copy(); sm.thumbnail((2000, 4000)); sp = os.path.join(outdir, "00_overview_small.jpg"); sm.save(sp, "JPEG", quality=88)
     return paths, op, sp
@@ -436,7 +436,7 @@ def check(T):
     errs = []
     for m in re.finditer(BANNED, T): errs.append("來源名或禁用段：" + m.group(0))
     for pat, why in [(r"距", "距離描述"), (r"[+\-−]\d+(\.\d+)?%", "帶正負號的百分比"), (r"SMA\s?120|120\s?(日)?均線", "MA120 寫法"),
-                     (r"UTC|\(UTC", "時區寫法"), (r"數天|數週|數月", "週期標籤"), (r"現價來源|價格來源", "現價來源"), (r"免責|不構成投資建議", "免責聲明"),
+                     (r"(?<!\()UTC(?!\+8\))|\(UTC(?!\+8\))", "時區寫法"), (r"數天|數週|數月", "週期標籤"), (r"現價來源|價格來源", "現價來源"), (r"免責|不構成投資建議", "免責聲明"),
                      (r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", "emoji"), (r"約\s?\d+%", "百分比距離（約 x%）")]:
         for m in re.finditer(pat, T): errs.append(f"{why}：{m.group(0)}")
     prices = []
@@ -450,7 +450,7 @@ def check(T):
     # 各段數字重複（警告）
     warns = []
     for sec in re.split(SEP, T):
-        nums = [x for x in re.findall(r"(?<![\d/])[+\-]?\d+(?:[.,]\d+)*(?![\d/])", re.sub(r"\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}|\d{4} 年|\d+ 月|\d{1,2}:\d{2}|\d+ 日|\d+ 年期|\d{4}\.\d{2}\.\d{2}", "", sec))]
+        nums = [x for x in re.findall(r"(?<![\d/])[+\-]?\d+(?:[.,]\d+)*(?![\d/])", re.sub(r"\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}|\d{4} 年|\d+ 月|\d{1,2}:\d{2}|\d+ 日|\d+ 年期|\d{4}\.\d{2}\.\d{2}|\(UTC\+8\)", "", sec))]
         d = {x for x in nums if nums.count(x) > 1 and x not in ("1", "0", "30", "60", "2", "3")}
         if d: warns.append("同段數字重複：" + ",".join(sorted(d)))
     return errs, warns, [s for s, _ in prices]

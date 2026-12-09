@@ -133,7 +133,7 @@ def summary(j, when, ai):
     whale = f"・巨鯨散戶差：OKX {f1(w, 2)}（數字越負，大戶比散戶越偏空）" if w is not None else "・巨鯨散戶差：OKX -"
     L = ["BTC 持倉數據", f"{when.strftime('%Y.%m.%d %H:%M')} (UTC+8)｜{px}"]
     if NO_OKX:   # 授權移除 OKX：只放 Gate；【大戶】由 add_rvw 同款 ls_section 補齊
-        L = ["BTC 持倉數據", f"{when.strftime('%Y.%m.%d')} 台北時間 {when.strftime('%H:%M')}｜{px}"]
+        L = ["BTC 持倉數據", f"{when.strftime('%Y.%m.%d %H:%M')} (UTC+8)｜{px}"]
         L += sec("【大戶】", f"・大戶持倉：Gate {pct(g('多空差值_gate_大戶持倉'))}", f"・大戶帳戶：Gate {pct(g('多空差值_gate_大戶帳戶'))}",
                  "・定義：Binance 保證金前 20%；Gate/Bitget 未公開。")
         L += sec("【未平倉量】", "・" + "｜".join(([f"Binance {busd(g('binance_未平倉_usd'))}"] if g("binance_未平倉_usd") is not None else []) + [f"Gate {busd(g('未平倉_gate_usd'))}"]))

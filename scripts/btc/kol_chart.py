@@ -515,6 +515,18 @@ def slim_enabled():
         return False
 
 
+def page1_summary_enabled():
+    """Page-1 直接總結 (Manager 2026-12-09, Daniel via Manager). kol/kol_layout.json {"page1_summary": true|false};
+    env KOL_PAGE1_SUMMARY=1/0 overrides (preview without changing the saved setting). Default off."""
+    env = os.environ.get("KOL_PAGE1_SUMMARY")
+    if env in ("0", "1"):
+        return env == "1"
+    try:
+        return bool(json.load(open(LAYOUT_PATH)).get("page1_summary"))
+    except Exception:
+        return False
+
+
 def _vdate(v):
     return datetime.strptime(v["updated_at"][:16], "%Y-%m-%d %H:%M")
 
@@ -731,11 +743,18 @@ def build_model(v, use_slim=True):
             "n_talk": len(rows), "common_levels": cl, "divergence": dv,
             "bull": [r for r in rows if r["stance"] == "偏多"],
             "bear_neutral": sorted([r for r in rows if r["stance"] != "偏多"], key=lambda r: order[r["stance"]]),
-            "warnings": warnings}
+            "warnings": warnings,
+            "overview": ((slim or {}).get("overview") or "").strip(),
+            "overview_text": ((slim or {}).get("overview_text") or "").strip(),
+            "page1_summary": page1_summary_enabled()}
 
 
 def model_strings(m):
     out = list(m["common_levels"]) + [m["divergence"]]
+    if m.get("page1_summary") and m.get("overview"):
+        out.append(m["overview"])
+    if m.get("page1_summary") and m.get("overview_text"):
+        out.append(m["overview_text"])
     for r in m["bull"] + m["bear_neutral"]:
         out += [r["line"]] + r["points"]
     return out
@@ -812,7 +831,11 @@ def render_slim_page(m, kind, out, page_i, page_n, max_points, viol):
     y = PAD_Y + 70
     bb = put(d, (left, y), f"分析師觀點（{page_i}/{page_n}）", F(fs(84), True), TH["title"], label="title")
     y = bb[3] + GAP_LINE
-    bb = put(d, (left, y), f"更新 {ts:%m/%d} 台北時間 {ts:%H:%M}　{tag}", F(fs(46)), TH["muted"], label="ts")
+    if kind == "overview" and m.get("page1_summary"):
+        ts_txt = f"更新 {ts:%m/%d} {ts:%H:%M} (UTC+8)　{tag}"
+    else:
+        ts_txt = f"更新 {ts:%m/%d} {ts:%H:%M} (UTC+8)　{tag}"
+    bb = put(d, (left, y), ts_txt, F(fs(46)), TH["muted"], label="ts")
     y = bb[3] + 36
 
     if kind == "overview":
@@ -831,27 +854,36 @@ def render_slim_page(m, kind, out, page_i, page_n, max_points, viol):
         bb = put(d, (left, y), f"本期談到 BTC 共 {n_talk} 位", F(fs(40)), TH["muted"], label="n_talk")
         y = bb[3] + 40
         f, fb = F(fs(48)), F(fs(48), True)
-        bb = put(d, (left, y), "共同價位", F(fs(52), True), TH["price"], label="cl:h")
-        y = bb[3] + 20
-        for i, item in enumerate(m["common_levels"]):
-            lvl, _, note = item.partition("｜")
-            lb = put(d, (left, y), lvl, fb, TH["price"], label=f"cl:{i}:lvl")
-            x0 = left + d.textlength(lvl, font=fb) + 40
-            parts = [x.strip() for x in note.split("；") if x.strip()]
-            if len(parts) == 1 and d.textlength(note, font=f) <= right - x0:   # level + note on one line
-                y2, nl = para(d, y, note, f, TH["text"], f"cl:{i}", x0=x0)
-            else:                                     # one line per attribution under the level
-                y2, nl = lb[3] + GAP_LINE, 0
-                for k, part in enumerate(parts):
-                    y2, n_ = para(d, y2, part, f, TH["text"], f"cl:{i}:{k}", x0=left + fs(40)); nl += n_
-            if nl > 3:
-                viol.append(f"cl:{i}:too_long:{nl}_lines")
-            y = max(lb[3] + GAP_LINE, y2) + 18
-        y += 16
-        bb = put(d, (left, y), "主要分歧", F(fs(52), True), TH["title"], label="dv:h")
-        y = bb[3] + 20
-        y, _ = para(d, y, m["divergence"], f, TH["text"], "dv")
-        y += 20
+        if m.get("page1_summary"):
+            bb = put(d, (left, y), "整體總結", F(fs(52), True), TH["price"], label="ov:h")
+            y = bb[3] + 20
+            y, nl = para(d, y, m.get("overview", ""), f, TH["text"], "ov")
+            if nl > 6:
+                viol.append(f"ov:too_long:{nl}_lines")
+            y += 34
+        else:
+            bb = put(d, (left, y), "共同價位", F(fs(52), True), TH["price"], label="cl:h")
+            y = bb[3] + 20
+            for i, item in enumerate(m["common_levels"]):
+                lvl, _, note = item.partition("｜")
+                lb = put(d, (left, y), lvl, fb, TH["price"], label=f"cl:{i}:lvl")
+                x0 = left + d.textlength(lvl, font=fb) + 40
+                parts = [x.strip() for x in note.split("；") if x.strip()]
+                if len(parts) == 1 and d.textlength(note, font=f) <= right - x0:   # level + note on one line
+                    y2, nl = para(d, y, note, f, TH["text"], f"cl:{i}", x0=x0)
+                else:                                     # one line per attribution under the level
+                    y2, nl = lb[3] + GAP_LINE, 0
+                    for k, part in enumerate(parts):
+                        y2, n_ = para(d, y2, part, f, TH["text"], f"cl:{i}:{k}", x0=left + fs(40)); nl += n_
+                if nl > 3:
+                    viol.append(f"cl:{i}:too_long:{nl}_lines")
+                y = max(lb[3] + GAP_LINE, y2) + 18
+            y += 16
+        if not m.get("page1_summary"):   # 新版第一頁：主要分歧併入整體總結，不另外畫
+            bb = put(d, (left, y), "主要分歧", F(fs(52), True), TH["title"], label="dv:h")
+            y = bb[3] + 20
+            y, _ = para(d, y, m["divergence"], f, TH["text"], "dv")
+            y += 20
     else:
         cnt_line = "　·　".join(f"{'看多' if k == '偏多' else '看空' if k == '偏空' else '中性'} {m['counts'][k]} 位"
                                 for k in (("偏多",) if kind == "bull" else ("偏空", "中性")))
@@ -885,7 +917,8 @@ def render_slim_page(m, kind, out, page_i, page_n, max_points, viol):
                 y, _ = para(d, y, p, bf, TH["text"], f"p:{r['handle']}:{j}", x0=left + fs(56))
             y += GAP_BLOCK
             d.line([left, y, right, y], fill=TH["grid"], width=2); y += GAP_AFTER_SEP
-    bb = put(d, (left, y + 4), f"{WATERMARK}　·　整理 {n_talk} 位分析師近期談到 BTC 的重點　·　{page_i}/{page_n}",
+    foot_mid = "整理分析師近期談到 BTC 的重點" if (kind == "overview" and m.get("page1_summary")) else f"整理 {n_talk} 位分析師近期談到 BTC 的重點"
+    bb = put(d, (left, y + 4), f"{WATERMARK}　·　{foot_mid}　·　{page_i}/{page_n}",
              F(fs(36)), TH["muted"], label="foot")
     Hc = bb[3] + PAD_Y
     if Hc > H:
@@ -913,7 +946,10 @@ def render_slim(v, out_prefix, use_slim=True):
     viol = banned_hits(model_strings(m))
     if not m["n_talk"]:
         viol.append("no_analysts")
-    if not m["common_levels"]:
+    if m.get("page1_summary"):
+        if not m.get("overview"):
+            viol.append("no_overview")
+    elif not m["common_levels"]:
         viol.append("no_common_levels")
     pages = [("overview", 1), ("bull", 2), ("bear_neutral", 3)]
     metas, paths = [], []

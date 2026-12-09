@@ -378,8 +378,8 @@ def fmt_time(dt: datetime) -> str:
 
 
 def fmt_time_text(dt: datetime) -> str:
-    """對外文案：台北時間 11/17 08:38，不嵌括號、不含來源。"""
-    return f"台北時間 {dt.month}/{dt.day} {dt.strftime('%H:%M')}"
+    """對外文案：11/17 08:38 (UTC+8)，不含來源。（UTC+8）是唯一允許的括號，檢查會先排除。"""
+    return f"{dt.month}/{dt.day} {dt.strftime('%H:%M')} (UTC+8)"
 
 
 def closed_bars(rows: list[dict]) -> list[dict]:
@@ -2078,6 +2078,7 @@ def macd_sentence(macd_d: dict, macd_4: dict | None = None) -> str:
 
 def _strip_datetimes(text: str) -> str:
     """拿掉日期時間，避免把 11/17 09:23 或 2026.11.17 當成價位數字。"""
+    text = re.sub(r"\s*\(UTC\+8\)", " ", text)   # 時區標註不是價位數字，先排除
     text = re.sub(r"台北時間\s+\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2}", " ", text)
     text = re.sub(r"\d{4}[./-]\d{1,2}[./-]\d{1,2}(?:\s+\d{1,2}:\d{2})?", " ", text)
     text = re.sub(r"\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2}", " ", text)
@@ -2758,7 +2759,7 @@ def render_report_slim(now: datetime, market: dict, rng: dict, check: dict, ma_d
 # 主流程
 # ---------------------------------------------------------------------------
 def parse_when(s: str | None) -> datetime:
-    """解析發布標題時間（台北時間 YYYY-MM-DD HH:MM）。"""
+    """解析發布標題時間（YYYY-MM-DD HH:MM，UTC+8）。"""
     if not s:
         return datetime.now(TAIPEI)
     raw = str(s).strip().replace("T", " ")
@@ -3130,7 +3131,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--levels", action="store_true", help="只把 levels JSON 印到 stdout，供 publish 使用")
     p.add_argument("--demo-states", metavar="DIR", help="用假資料輸出六種狀態樣稿並做數字自檢，不抓盤")
     p.add_argument("--price", type=float, default=None, help="沿用發布標題現價，不再自己抓 ticker")
-    p.add_argument("--when", default=None, help="台北時間 YYYY-MM-DD HH:MM，沿用發布標題時間")
+    p.add_argument("--when", default=None, help="YYYY-MM-DD HH:MM (UTC+8)，沿用發布標題時間")
     p.add_argument("--market-file", default=None, help="回測用：讀已存好的 K 線 JSON，不抓盤")
     p.add_argument("--state-dir", default=None, help="狀態檔目錄；正式預設 state/short_model（不放 out/）")
     args = p.parse_args(argv)
