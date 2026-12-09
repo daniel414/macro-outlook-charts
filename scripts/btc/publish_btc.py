@@ -160,16 +160,16 @@ def _quiet(a, days=3):
         import datetime as _d
         return (_d.date.today() - _d.date.fromisoformat(a.get("latest_post", "")[:10])).days > days
     except Exception: return False
-# 鋒哥 長期觀點（與 fengge_section.FAV_VIEWS long 同步，人工維護）
-KOL_EXTRA_LONG = {"traderfengge": ["57,700 為本輪低點", "目標回前高約 130,000", "失效：跌回 70,000，再破 60,000 則反轉失敗"]}
-# Analyst name -> X handle (Daniel 2026-10-24: 分析師一律用 X 帳號；鋒哥 保留中文)
+# Analyst name -> X handle (Daniel 2026-10-24: 分析師一律用 X 帳號)
 X_HANDLE = {"benjamincowen": "benjamincowen", "Benjamin Cowen": "benjamincowen", "Cowen": "benjamincowen",
             "KrownCryptoCave": "KrownCryptoCave", "Krown": "KrownCryptoCave", "KillaXBT": "KillaXBT", "Killa": "KillaXBT",
             "SailorManCrypto": "SailorManCrypto", "SailorMan": "SailorManCrypto", "Murphychen888": "Murphychen888", "Murphy": "Murphychen888",
             "market_beggar": "market_beggar", "qinbafrank": "qinbafrank", "0xCryptoChan": "0xCryptoChan", "damskotrades": "damskotrades",
-            "rektcapital": "rektcapital", "RektProof": "RektProof", "WallStreet0Name": "WallStreet0Name", "jstin0502": "jstin0502", "zemummy1": "zemummy1", "十老板": "zemummy1"}
+            "rektcapital": "rektcapital", "RektProof": "RektProof", "WallStreet0Name": "WallStreet0Name", "jstin0502": "jstin0502", "zemummy1": "zemummy1", "十老板": "zemummy1", "ethbitbrother": "ethbitbrother"}
 def xh_name(h):
-    return "鋒哥" if h == "traderfengge" else "@" + X_HANDLE.get(h, h)
+    if h == "blknoiz06": return "Ansem"
+    if h == "ethbitbrother": return "以太坊教授幣哥"
+    return "@" + X_HANDLE.get(h, h)
 def xh(text):
     """Replace bare analyst names in free text with @handle (skip already-@ and parts of longer words)."""
     for k in sorted(X_HANDLE, key=len, reverse=True):

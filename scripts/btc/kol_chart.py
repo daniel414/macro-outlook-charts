@@ -490,7 +490,7 @@ LEVEL_DAYS = 3           # auto fallback: dated log segments newer than this are
 MAX_COMMON = 6
 MAX_POINTS, MIN_POINTS = 4, 2
 WATERMARK = "4dan.app"
-DISPLAY = {"traderfengge": "鋒哥"}   # Daniel 2026-10-24: X handles, 鋒哥 stays Chinese
+DISPLAY = {"ethbitbrother": "以太坊教授幣哥", "blknoiz06": "Ansem"}   # 2026-12-07: 以太坊教授幣哥; 2026-12-09: Ansem (traderfengge display removed 2026-12-09)
 # Rendered / text content must never contain these
 BANNED = ["未談", "標的無法確認", "無法確認", "不列入", "不列為", "屬個股", "未註明", "未給 BTC", "數天", "數週",
           "數日", "http", "www.", "t.me", "youtube.com", "距今", "距離", "距現價"]

@@ -12,7 +12,8 @@ Special-case accounts:
   - @zemummy1 — 十老板；normal X fetch
 
 Cost: one get_users_posts per top-level account in kol_accounts.json, plus one per aliases[] entry that has an id, per full round. Analysis 2026-10-14 in analysis_20261014.md.
-YouTube（鋒哥 traderfengge，頻道 UCqKGLcPxejYCq0rKN51sDJg @Traderfengge）：每次 KOL 更新先跑 python3 youtube_check.py
+YouTube（原 traderfengge 頻道 UCqKGLcPxejYCq0rKN51sDJg）：2026-12-09 起已依 Daniel 要求從 /btckol 移除，routine 不再跑 youtube_check.py；以下流程僅保留供參考，youtube_apply.py 會把該帳號條目寫回 latest_view.json，不要執行。
+（舊流程）每次 KOL 更新先跑 python3 youtube_check.py
   -> 有新影片會轉錄（字幕優先，沒有就 faster-whisper small，float32；int8 在本機出亂碼）到 youtube/<id>.txt 並列入 youtube/pending.json
   -> 讀轉錄摘 BTC 方向/價位/理由，寫 summary.json 後跑 python3 youtube_apply.py summary.json（更新 latest_view.json traderfengge 條目、stance_history、標記完成）
 
