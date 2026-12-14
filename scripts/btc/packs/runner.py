@@ -93,6 +93,7 @@ def prepare_btc(d, scratch):
     pk["draft_rc"] = rc
     pk["draft_summary"] = rd(os.path.join(pub_dir, "summary_send.txt"))
     pk["draft_forecast"] = rd(os.path.join(pub_dir, "forecast_send.txt"))
+    open(os.path.join(d, "draft_summary.txt"), "w").write(pk["draft_summary"])
     pk["draft_log"] = [l for l in se.splitlines() if l.startswith(("LEVELS", "MIDLONG", "SHORT", "WARN", "PRICE_SOURCE"))][:8]
     m = re.search(r"LEVELS (\{.*\})", se); pk["levels"] = json.loads(m.group(1)) if m else None
     if scratch:
@@ -169,8 +170,74 @@ def to_txt(pk):
         sec(k, v)
     return "\n".join(L) + "\n"
 
+BREAKOUT_PENDING = os.path.join(ROOT, "state/range_breakout_pending.json")
+
+def breakout_line():
+    """盤整突破事件 -> 發布文字裡的一行；沒有事件回 ""。"""
+    ev = jl(BREAKOUT_PENDING)
+    if not ev or ev.get("event", "none") == "none": return ""
+    lo, hi = ev.get("lo"), ev.get("hi")
+    rng = f"{lo:,.0f}～{hi:,.0f}" if lo and hi else ""
+    d = ev.get("date", ""); md = f"{d[5:7]}/{d[8:10]}" if len(d) == 10 else d
+    e = ev["event"]
+    if e == "breakout_up": return f"・盤整區 {rng} 在 {md} 日線收盤向上突破，連續收盤站穩才算有效，短線常有假突破"
+    if e == "breakout_down": return f"・盤整區 {rng} 在 {md} 日線收盤向下跌破，連續收盤站穩才算有效，短線常有假突破"
+    if e == "back_inside": return f"・盤整區 {rng} 突破後在 {md} 日線收盤又回到區間內，先前的突破可能是假突破"
+    return ""
+
+def verify_btc(text_summary, text_fc):
+    probs = []
+    for sec in ("大戶", "未平倉量", "資金費率", "Ahr999"):
+        if f"【{sec}】" not in text_summary: probs.append(f"摘要缺【{sec}】")
+    for sec in ("短線", "中期", "長期"):
+        if f"【{sec}】" not in text_fc: probs.append(f"預測缺【{sec}】")
+    allt = text_summary + text_fc
+    for b in ("OKX", "CryptoQuant", "Hyperliquid", "已移除", "現價來源", "台北時間"):
+        if b in allt: probs.append(f"出現禁用字 {b}")
+    if not re.search(r"\d{2}/\d{2} \d{2}:\d{2} \(UTC\+8\)", allt): probs.append("時間格式不是 MM/DD HH:MM (UTC+8)")
+    return probs
+
+def verify_onchain(t):
+    probs = []
+    if not t.strip(): probs.append("鏈上文字是空的")
+    for b in ("現價來源", "台北時間", "已移除"):
+        if b in t: probs.append(f"出現禁用字 {b}")
+    if "(UTC+8)" not in t: probs.append("時間沒有 (UTC+8)")
+    return probs
+
+def charts_sync(scratch):
+    """把 onchain/site_data 同步到 charts repo 並 commit＋一般 push（scratch 只列出差異，不 commit、不 push）。"""
+    repo = "/workspace/charts-sync"
+    rc, so, se = sh(["git", "-C", repo, "pull", "--ff-only", "-q"], timeout=120)
+    src = os.path.join(ROOT, "onchain/site_data"); dst = os.path.join(repo, "scripts/onchain/site_data")
+    if not os.path.isdir(src): return ["charts sync：本機沒有 onchain/site_data"]
+    changed = []
+    for f in sorted(os.listdir(src)):
+        a, b = os.path.join(src, f), os.path.join(dst, f)
+        if not os.path.exists(b) or open(a, "rb").read() != open(b, "rb").read(): changed.append(f)
+    if scratch:
+        print(f"CHARTS_SYNC dry-run changed={len(changed)}"); return []
+    if not changed:
+        print("CHARTS_SYNC no change"); return []
+    for f in changed: shutil.copy2(os.path.join(src, f), os.path.join(dst, f))
+    sh(["git", "-C", repo, "add", "scripts/onchain/site_data"])
+    sh(["git", "-C", repo, "-c", "user.name=Bitcoin Analysis", "-c", "user.email=bitcoin-analysis@local", "commit", "-q", "-m", "onchain: refresh site_data " + dt.datetime.now().strftime("%Y-%m-%d")])
+    rc, so, se = sh([PY_, os.path.join(ROOT, "onchain/push_charts_sync.py")], timeout=180)
+    ok = "PUSH_OK" in (so + se)
+    print("CHARTS_SYNC", "pushed" if ok else "push failed")
+    return [] if ok else ["charts sync push 失敗"]
+
 def publish(job, d, scratch, text):
+    bl = breakout_line() if job == "btc" else ""
+    if bl: print("BREAKOUT " + bl)
     if job == "btc":
+        if bl and not text:
+            # 以草稿摘要為底，把盤整突破事件寫進【技術結構】；沒有該段就附在最後
+            base = rd(os.path.join(d, "draft_summary.txt")) or rd(os.path.join(ROOT, "out/publish/summary_send.txt"))
+            if bl not in base:
+                m = re.search(r"【技術結構】\n(?:・[^\n]*\n?)*", base)
+                base = (base[:m.end()].rstrip("\n") + "\n" + bl + "\n" + base[m.end():]) if m else base.rstrip("\n") + "\n\n" + bl + "\n"
+            text = os.path.join(d, "summary_with_breakout.txt"); open(text, "w").write(base if base.endswith("\n") else base + "\n")
         cmd = [PY_, "publish_btc.py"] + (["--dry-run"] if scratch else []) + (["--text", text] if text else [])
     elif job == "onchain":
         cmd = [PY_, "onchain/update_onchain.py"] + (["--dry-run"] if scratch else [])
@@ -191,7 +258,26 @@ def publish(job, d, scratch, text):
             open(t, "wb").write(b); os.utime(t, (mt, mt))
     print((so[-1500:] if so else "")); print("\n".join(l for l in se.splitlines() if not l.startswith("PRICE_SOURCE"))[-1200:], file=sys.stderr)
     print(f"PUBLISH {job} rc={rc} {'(dry-run)' if scratch else ''}")
-    return rc
+    if rc != 0: return rc
+    probs = []
+    if job == "btc":
+        probs = verify_btc(rd(os.path.join(ROOT, "out/publish/summary_send.txt")), rd(os.path.join(ROOT, "out/publish/forecast_send.txt")))
+        if bl and bl not in rd(os.path.join(ROOT, "out/publish/summary_send.txt")): probs.append("盤整突破行沒有出現在發布摘要")
+    elif job == "onchain":
+        probs = verify_onchain(so)
+        if not scratch:
+            rc2, so2, se2 = sh([PY_, "onchain/sync_site_data.py"], timeout=300)
+            if rc2 != 0: probs.append("sync_site_data 失敗")
+            probs += charts_sync(False)
+        else:
+            charts_sync(True)
+    if scratch and job == "btc":
+        # dry-run 會覆寫 out/publish 送出檔，這裡不還原（本機暫存，非正式發布內容）
+        pass
+    print(f"VERIFY {job} {'OK' if not probs else 'FAIL ' + '；'.join(probs)}")
+    if not scratch and bl and not probs and job == "btc":
+        os.remove(BREAKOUT_PENDING); print("BREAKOUT_PENDING cleared")
+    return 1 if probs else 0
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("cmd", choices=["prepare", "publish", "alerts"]); ap.add_argument("job", nargs="?", choices=["btc", "onchain", "btc2"])
