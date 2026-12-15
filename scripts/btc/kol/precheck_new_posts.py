@@ -3,26 +3,37 @@
 
 步驟（routine）：
   1) python3 kol/precheck_new_posts.py plan
-       列出每個帳號的 id 與 since_id，照 kol/README.md 的參數用 X 工具抓，結果存成 kol/fetch_results/pre_<username>.txt
+       先印出抓取說明（X 工具、參數名稱、存檔路徑與格式），再逐行列出每個帳號的 id 與 since_id，
+       以及該帳號可直接照抄的 get_users_posts 參數。欄位名稱一律照說明，不要自己改。
   2) python3 kol/precheck_new_posts.py scan --dir kol/fetch_results --prefix pre_
        不改任何正式檔。輸出第一行：
-         NO_NEW            沒有新貼文，或新貼文都明顯與 BTC 無關 -> 直接結束，不 ingest、不重畫、不發布、不回報
+         NO_NEW            每一個 plan 列出的帳號都抓取成功，且都沒有新貼文，或新貼文都明顯與 BTC 無關
+                           -> 直接結束，不 ingest、不重畫、不發布、不回報
          NEED_JUDGEMENT n  有 n 個帳號出現可能與 BTC 相關的新貼文；接著輸出精簡包 JSON（只含這些帳號的新貼文，
                            以及該帳號在 latest_view.json 的 stance、stance_note、price_levels、latest_post）
-         FETCH_INCOMPLETE  有帳號沒抓到結果檔或結果無法解析 -> 照舊流程處理，不可當成 NO_NEW
+         FETCH_INCOMPLETE  任一帳號：沒有結果檔、結果檔是錯誤內容（error／err／errors／detail／message 等）、
+                           空檔、無法解析、缺少 meta.result_count、result_count>0 卻沒有 data 或 newest_id、
+                           貼文缺 id、或結果檔比本次 plan 舊（上一輪殘留） -> 不可當成 NO_NEW，重新抓取
+       exit code：NO_NEW／NEED_JUDGEMENT 為 0，FETCH_INCOMPLETE 為 2。
   3) 判讀完、發布成功後：python3 kol/precheck_new_posts.py commit --dir ... --prefix pre_
        等同 ingest.py：把新貼文寫進 raw/posts.jsonl 並更新 since_id。NO_NEW 但有新的非 BTC 貼文時也要 commit，避免下次重抓。
        scan 結果裡的 nonbtc_new 列出這類貼文數。
+       --dir 可用相對或絕對路徑，從任何目錄執行都可以。commit 前先確認所有結果檔有效，否則不寫入並 exit 2；
+       寫入後重新讀 kol_accounts.json，逐一核對每個帳號的 since_id 是否等於預期值，全部正確才印 COMMIT_OK（exit 0），
+       否則印 COMMIT_FAIL 並列出不符的帳號，exit 1。
 判斷原則：只把「明顯無關」的貼文排除（純表情／純提及／純網址、或只談個股且沒提到 BTC）；其餘一律交給判讀，寧可多判不漏判。
 """
-import argparse, json, os, re, sys
+import argparse, json, os, re, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ACC = os.path.join(HERE, "kol_accounts.json")
 VIEW = os.path.join(HERE, "latest_view.json")
+PLAN_STATE = os.path.join(HERE, "fetch_results", ".precheck_plan.json")
+FETCH_RESULTS = os.path.join(HERE, "fetch_results")
 
 BTC = re.compile(r"(?i)(\bbtc\b|bitcoin|比特幣|比特币|大餅|大饼|\$btc|sats\b|satoshi|減半|减半|鏈上|链上|mvrv|nupl)")
 STOCK = re.compile(r"(?i)(\bnvda|nvidia|英偉達|英伟达|輝達|\baapl\b|蘋果|apple|\btsla\b|特斯拉|tesla|\bmstr\b|hype\b|nasdaq|納指|s&p|spx|美股|股票|個股|个股|fed\b|fomc.*股|ai\b)")
 NOISE = re.compile(r"(@\w{1,15}|https?://\S+|\s+)")
+ERROR_KEYS = ("error", "err", "errors", "detail", "message", "isError", "is_error", "status_code")
 
 def accounts():
     acc = json.load(open(ACC)); out = []
@@ -34,12 +45,50 @@ def accounts():
     return out
 
 def parse(path):
-    t = open(path, encoding="utf-8").read()
-    m = re.search(r"^(\{.*\})$", t, re.M)
-    if not m:
-        try: return json.loads(t)
-        except Exception: return None
-    return json.loads(m.group(1))
+    """回傳 (物件或 None, 失敗原因或 None)。整檔 JSON 優先；否則找單行 JSON（與 ingest.py 相同的格式）。"""
+    try:
+        t = open(path, encoding="utf-8").read()
+    except Exception as e:
+        return None, "read_error:" + type(e).__name__
+    if not t.strip():
+        return None, "empty_file"
+    try:
+        j = json.loads(t)
+    except Exception:
+        j = None
+        m = re.search(r"^(\{.*\})$", t, re.M)
+        if m:
+            try: j = json.loads(m.group(1))
+            except Exception: j = None
+        if j is None:
+            return None, "unparseable"
+    if not isinstance(j, dict):
+        return None, "not_an_object"
+    return j, None
+
+def validate(j):
+    """結果檔是否為一次成功的 get_users_posts 回應。回傳失敗原因或 None。"""
+    errs = [k for k in ERROR_KEYS if k in j and j.get(k) not in (None, [], {}, "", False)]
+    if errs and not j.get("data"):
+        return "error_payload:" + "/".join(errs)
+    # data 存在時 errors 多半只是被引用的貼文／帳號無法展開（includes），貼文本體仍完整，視為成功
+    meta = j.get("meta")
+    if not isinstance(meta, dict) or not isinstance(meta.get("result_count"), int):
+        return "missing_meta_result_count"
+    rc = meta["result_count"]
+    data = j.get("data")
+    if rc == 0:
+        if data:
+            return "result_count_0_with_data"
+        return None
+    if not isinstance(data, list) or not data:
+        return "missing_data"
+    for p in data:
+        if not isinstance(p, dict) or not re.fullmatch(r"\d+", str(p.get("id", ""))):
+            return "post_missing_id"
+    if not re.fullmatch(r"\d+", str(meta.get("newest_id", ""))):
+        return "missing_newest_id"
+    return None
 
 def classify(p):
     text = ((p.get("note_tweet") or {}).get("text")) or p.get("text") or ""
@@ -51,28 +100,68 @@ def classify(p):
     return "maybe"
 
 def plan():
-    for u, a, owner in accounts():
-        print(json.dumps({"username": u, "id": a.get("id"), "since_id": a.get("since_id"), "owner": owner}, ensure_ascii=False))
+    accts = accounts()
+    import time
+    try:
+        os.makedirs(FETCH_RESULTS, exist_ok=True)
+        json.dump({"planned_at": time.time(), "accounts": [u for u, a, o in accts]}, open(PLAN_STATE, "w"))
+    except Exception as e:
+        print(json.dumps({"warn": "無法寫入 plan 紀錄：" + type(e).__name__}, ensure_ascii=False))
+    print(json.dumps({"fetch_instructions": {
+        "tool": "X get_users_posts",
+        "params": "id=<id> max_results=25 exclude=replies,retweets post.fields=created_at,public_metrics,note_tweet since_id=<since_id>",
+        "note": "欄位參數名稱是 post.fields，不要改成 tweet.fields 或其他名稱；id 是使用者數字 id，不是 username；since_id 為 null 時省略 since_id",
+        "save_as": "/workspace/btc-sentiment/kol/fetch_results/pre_<username>.txt（工具回傳的完整原始 JSON 原樣存檔；錯誤回應也照樣存，不要略過）",
+        "success_format": "{\"data\":[...],\"meta\":{\"result_count\":n,\"newest_id\":...}}；沒有新貼文時為 {\"meta\":{\"result_count\":0}}",
+        "then": "cd /workspace/btc-sentiment && python3 kol/precheck_new_posts.py scan --dir kol/fetch_results --prefix pre_",
+        "accounts": len(accts)}}, ensure_ascii=False))
+    for u, a, owner in accts:
+        sid = a.get("since_id")
+        call = f"get_users_posts id={a.get('id')} max_results=25 exclude=replies,retweets post.fields=created_at,public_metrics,note_tweet"
+        if sid: call += f" since_id={sid}"
+        print(json.dumps({"username": u, "id": a.get("id"), "since_id": sid, "owner": owner,
+                          "save_as": f"kol/fetch_results/pre_{u}.txt", "call": call}, ensure_ascii=False))
+
+def find_file(d, prefix, u):
+    for ext in (".txt", ".json"):
+        f = os.path.join(d, f"{prefix}{u}{ext}")
+        if os.path.exists(f):
+            return f
+    return None
+
+def plan_time(d):
+    """只有在掃描預設的 fetch_results 目錄時，才用 plan 時間判斷殘留檔。"""
+    try:
+        if os.path.realpath(d) != os.path.realpath(FETCH_RESULTS):
+            return None
+        return float(json.load(open(PLAN_STATE))["planned_at"])
+    except Exception:
+        return None
 
 def gather(d, prefix):
-    res = {}; missing = []
+    res = {}; bad = []
+    pt = plan_time(d)
     for u, a, owner in accounts():
-        cands = [os.path.join(d, f"{prefix}{u}.txt"), os.path.join(d, f"{prefix}{u}.json")]
-        f = next((c for c in cands if os.path.exists(c)), None)
+        f = find_file(d, prefix, u)
         if not f:
-            missing.append(u); continue
-        j = parse(f)
-        if j is None or (j.get("errors") and not j.get("data") and j.get("meta", {}).get("result_count") is None):
-            missing.append(u); continue
+            bad.append(f"{u}:no_result_file"); continue
+        if pt is not None and os.path.getmtime(f) < pt - 1:
+            bad.append(f"{u}:stale_result_file"); continue
+        j, why = parse(f)
+        if j is None:
+            bad.append(f"{u}:{why}"); continue
+        why = validate(j)
+        if why:
+            bad.append(f"{u}:{why}"); continue
         since = a.get("since_id")
         posts = [p for p in (j.get("data") or []) if not since or int(p["id"]) > int(since)]
-        res[u] = {"owner": owner, "posts": posts, "newest_id": (j.get("meta") or {}).get("newest_id")}
-    return res, missing
+        res[u] = {"owner": owner, "posts": posts, "newest_id": (j.get("meta") or {}).get("newest_id"), "file": os.path.abspath(f)}
+    return res, bad
 
 def scan(d, prefix, out_path=None):
-    res, missing = gather(d, prefix)
-    if missing:
-        print("FETCH_INCOMPLETE " + ",".join(missing)); return 2
+    res, bad = gather(d, prefix)
+    if bad:
+        print("FETCH_INCOMPLETE " + ",".join(bad)); return 2
     view = json.load(open(VIEW)); V = {a["handle"]: a for a in view["accounts"]}
     pack = {}; nonbtc = 0; total_new = 0
     for u, r in res.items():
@@ -101,20 +190,42 @@ def scan(d, prefix, out_path=None):
     if out_path: open(out_path, "w").write(body)
     print(body); return 0
 
+def since_map():
+    return {u: a.get("since_id") for u, a, owner in accounts()}
+
 def commit(d, prefix):
-    import subprocess
+    d = os.path.abspath(d)
+    res, bad = gather(d, prefix)
+    if bad:
+        print("COMMIT_FAIL FETCH_INCOMPLETE " + ",".join(bad)); return 2
+    before = since_map()
+    expected = {}
+    for u, r in res.items():
+        nid = r["newest_id"]; old = before.get(u)
+        expected[u] = nid if nid and (not old or int(nid) > int(old)) else old
     args = []
-    for u, a, owner in accounts():
-        for ext in (".txt", ".json"):
-            f = os.path.join(d, f"{prefix}{u}{ext}")
-            if os.path.exists(f): args += [u, f]; break
-    r = subprocess.run([sys.executable, os.path.join(HERE, "ingest.py")] + args, cwd=HERE, capture_output=True, text=True)
-    print(r.stdout.strip()); return r.returncode
+    for u, r in res.items():
+        args += [u, r["file"]]
+    p = subprocess.run([sys.executable, os.path.join(HERE, "ingest.py")] + args, cwd=HERE, capture_output=True, text=True)
+    if p.stdout.strip(): print(p.stdout.strip())
+    if p.returncode != 0:
+        print("COMMIT_FAIL ingest.py exit " + str(p.returncode))
+        if p.stderr.strip(): print(p.stderr.strip()[-2000:])
+        return 1
+    nodata = [l for l in p.stdout.splitlines() if l.endswith(" no data")]
+    after = since_map()
+    wrong = [f"{u}:expected={expected[u]} got={after.get(u)}" for u in expected if after.get(u) != expected[u]]
+    if nodata or wrong:
+        print("COMMIT_FAIL " + " ".join(wrong + ["ingest_no_data:" + l.split()[0] for l in nodata])); return 1
+    changed = sum(1 for u in expected if before.get(u) != after.get(u))
+    print(f"COMMIT_OK verified {len(expected)} accounts, since_id advanced {changed}")
+    return 0
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("cmd", choices=["plan", "scan", "commit"])
-    ap.add_argument("--dir", default=os.path.join(HERE, "fetch_results")); ap.add_argument("--prefix", default="pre_"); ap.add_argument("--out")
+    ap.add_argument("--dir", default=FETCH_RESULTS); ap.add_argument("--prefix", default="pre_"); ap.add_argument("--out")
     a = ap.parse_args()
+    a.dir = os.path.abspath(a.dir)
     if a.cmd == "plan": plan()
     elif a.cmd == "scan": sys.exit(scan(a.dir, a.prefix, a.out))
     else: sys.exit(commit(a.dir, a.prefix))
