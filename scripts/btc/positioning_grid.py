@@ -274,8 +274,12 @@ def _in_tag(ax, y, text, color, fontsize=10):
     )
 
 
+LEV_META = {}   # 內部：K 線來源與 CVD 缺值，只進 JSON，不上圖
+
+
 def draw_leverage_stack_cell(ax):
     """右上角：價→OI合計K→CVD合計→OI加權費率（CoinGlass 序／配色）。"""
+    LEV_META.clear()
     import leverage_cvd as L
     from matplotlib.gridspec import GridSpecFromSubplotSpec
     ss = ax.get_subplotspec()
@@ -318,6 +322,9 @@ def draw_leverage_stack_cell(ax):
     okx_s, okx_sm = ([], {"kind": "excluded", "n": 0}) if NO_OKX else L.fetch_okx_spot_delta(hours + 10, price_by_ts=price_by_ts)
     cb_s, cb_sm = L.fetch_coinbase_spot_delta(hours + 10)
     spot, spot_meta = L.merge_delta_series([("Binance", bn_s, bn_sm)] + ([] if NO_OKX else [("OKX", okx_s, okx_sm)]) + [("Coinbase", cb_s, cb_sm)])
+    LEV_META.update(price={k: _pm.get(k) for k in ("source", "spot_source", "n", "start_ts", "end_ts")},
+                    spot_cvd={"included": spot_meta["included"], "missing": [n for n, m in spot_meta["per_venue"].items() if m.get("missing")],
+                              "error": bn_sm.get("error")})
     # omit_okx：合約 CVD 只剩 Bitget（API 只給約 30 根 1H），蓋不到視窗一半就不畫，避免右側只剩一小段
     if NO_OKX and fut and (fut[-1]["ts"] - fut[0]["ts"]) < 0.5 * hours * 3600:
         fut, fut_meta = [], {"included": [], "start_ts": spot_meta.get("start_ts"), "end_ts": spot_meta.get("end_ts")}
@@ -364,7 +371,8 @@ def draw_leverage_stack_cell(ax):
         _in_tag(a2, sy[-1]/1e6, f"現貨 {sy[-1]/1e6:+.1f}M", "#f0b90b", 9)
     a2.axhline(0, color=TH["muted"], lw=0.5); a2.set_xlim(*xlim)
     a2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}M"))
-    a2.legend(loc="upper left", fontsize=8, frameon=False, labelcolor=TH["text"], ncol=1)
+    if len(fx) or len(sx): a2.legend(loc="upper left", fontsize=8, frameon=False, labelcolor=TH["text"], ncol=1)
+    else: a2.set_yticks([])   # 沒有 CVD 資料：不留 +0M 刻度，免得被看成數值是 0
     a2.tick_params(labelbottom=False)
 
     a3 = axes[3]
@@ -381,7 +389,8 @@ def draw_leverage_stack_cell(ax):
     def _ft(ts):
         return datetime.fromtimestamp(ts, TZ).strftime("%m/%d %H:%M") if ts else "—"
     a3.text(0, -0.32,
-            f"CVD {_ft(fut_meta.get('start_ts'))}→{_ft(fut_meta.get('end_ts'))} · OI合計 {_ft(oi_meta.get('start_ts'))}→{_ft(oi_meta.get('end_ts'))} · 原始taker·非fapi",
+            (f"CVD {_ft(fut_meta.get('start_ts'))}→{_ft(fut_meta.get('end_ts'))} · " if len(fx) or len(sx) else "") +
+            f"OI合計 {_ft(oi_meta.get('start_ts'))}→{_ft(oi_meta.get('end_ts'))} · 原始taker·非fapi",
             transform=a3.transAxes, fontsize=8, color=TH["muted"], va="top")
     return axes
 
@@ -431,9 +440,10 @@ def main():
     vo, vg = (None if NO_OKX else fresh("未平倉_okx_usd", o, tf_max(a.tf))), fresh("未平倉_gate_usd", g, tf_max(a.tf))
     cur.update({"未平倉_gate_usd": vg} if NO_OKX else {"未平倉_okx_usd": vo, "未平倉_gate_usd": vg})
     try:
-        draw_leverage_stack_cell(ax)
+        draw_leverage_stack_cell(ax); LEV_META["drawn"] = True
     except Exception as e:
         import traceback; traceback.print_exc()
+        LEV_META.update(drawn=False, error=f"{type(e).__name__}: {e}")
         ax.text(0.5, 0.5, f"槓桿力道暫不可用\n{type(e).__name__}", transform=ax.transAxes,
                 ha="center", va="center", color=TH["down"], fontsize=12)
         head(ax, "槓桿力道（暫不可用）", "見日誌", "降級", "—")
@@ -528,6 +538,7 @@ def main():
     for k, v in STALE.items():
         fails.append(f"stale: {k} as of {v['asof']} (not shown as current)")
     cur["asof"], cur["stale"] = ASOF, STALE
+    cur["leverage_meta"] = LEV_META
     cur["btc"] = round(float(kl.c.iloc[-1]), 1); cur["fails"] = fails
     print("POSGRID_JSON " + json.dumps({k: (round(v, 6) if isinstance(v, float) else v) for k, v in cur.items()}, ensure_ascii=False))
     try:

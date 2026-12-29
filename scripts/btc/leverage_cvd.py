@@ -27,6 +27,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+import spot_klines as SK
 TZ8 = timezone(timedelta(hours=8))
 UA = {"User-Agent": "btc-sentiment-trial/1.0"}
 
@@ -157,22 +158,12 @@ def fetch_okx_perp_candles(hours: int = 250) -> tuple[list[dict], dict]:
 
 
 def fetch_bn_spot_ohlc(hours: int = 250) -> tuple[list[dict], dict]:
-    """Binance 現貨 api/v3/klines BTCUSDT 完整 OHLC（備援）。"""
-    d = _get(
-        f"https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit={min(hours + 5, 1000)}"
-    )
-    candles = [
-        {
-            "ts": int(r[0]) / 1000,
-            "o": float(r[1]),
-            "h": float(r[2]),
-            "l": float(r[3]),
-            "c": float(r[4]),
-        }
-        for r in d
-    ][-hours:]
+    """現貨 1H 完整 OHLC：Binance 優先，失敗換 spot_klines 的備援來源；保留未收完的最後一根。"""
+    bars, src = SK.recent("1h", hours)
+    candles = [{"ts": b[0] / 1000, "o": b[1], "h": b[2], "l": b[3], "c": b[4]} for b in bars]
     meta = {
-        "source": "Binance spot api/v3/klines BTCUSDT（完整 OHLC）",
+        "source": f"spot klines 1h: {src}（完整 OHLC）",
+        "spot_source": src,
         "note": "現貨價，非永續",
         "n": len(candles),
         "start_ts": candles[0]["ts"] if candles else None,
@@ -368,7 +359,11 @@ def merge_delta_series(parts: list[tuple[str, list[dict], dict]]) -> tuple[list[
 
 # ── Spot CVD ──────────────────────────────────────────────────────────────────
 def fetch_bn_spot_delta(hours: int = 240) -> tuple[list[dict], dict]:
-    d = _get(f"https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit={min(hours + 5, 1000)}")
+    """Binance 現貨 taker 買賣差。備援來源沒有主動買欄位，Binance 不可用就回空並標 missing，不用總量推估。"""
+    try:
+        d, src = SK.binance_taker("1h", hours)
+    except Exception as e:
+        return [], {"source": "Binance spot klines taker buy quote", "kind": "missing", "missing": True, "n": 0, "error": str(e)}
     rows = []
     for r in d:
         vol = float(r[7])  # quote volume USDT
@@ -377,6 +372,7 @@ def fetch_bn_spot_delta(hours: int = 240) -> tuple[list[dict], dict]:
     rows = rows[-hours:]
     return rows, {
         "source": "Binance spot klines taker buy quote",
+        "spot_source": src,
         "kind": "real",
         "n": len(rows),
         "start_ts": rows[0]["ts"] if rows else None,
@@ -820,7 +816,7 @@ def build_chart(days: float = 10.0, out: Optional[str] = None, dpi: float = 140)
         ax.yaxis.set_major_locator(MaxNLocator(4))
         right_tag(ax, xlim[1], candles[-1]["c"], f"{candles[-1]['c']:,.1f}", TH["title"], 12)
         ax.set_ylabel("價格", color=TH["muted"], fontsize=11)
-        price_title = "BTC 價格 · OKX 永續完整 OHLC（禁 fapi）" if "OKX" in str(price_meta.get("source")) else "BTC 價格 · Binance 現貨完整 OHLC（禁 fapi）"
+        price_title = "BTC 價格 · OKX 永續完整 OHLC（禁 fapi）" if "spot_source" not in price_meta else "BTC 價格 · 現貨完整 OHLC（禁 fapi）"
         ax.set_title(price_title, fontsize=13, fontweight="bold",
                      color=TH["title"], loc="left", pad=8)
         ax.tick_params(labelbottom=False)

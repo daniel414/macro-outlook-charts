@@ -24,20 +24,17 @@ UA = {"User-Agent": "btc-fengge/1.0"}
 B = "https://www.okx.com/api/v5/market/"
 def _get(u, t=10): return json.load(urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=t))
 BN_IV = {"1Wutc": "1w", "1Dutc": "1d", "4H": "4h", "1H": "1h"}
+NEED = {"1Wutc": 50, "1Dutc": 300, "4H": 120, "1H": 72}   # analyse() 需要的已收根數
 def bars_bn(bar, n):
-    """omit_okx：同格式改抓幣安現貨 K 線（api.binance.com，失敗改 data-api.binance.vision；非 fapi）。"""
-    import time as _t
-    for host in ("https://api.binance.com", "https://data-api.binance.vision"):
-        try:
-            d = _get(f"{host}/api/v3/klines?symbol=BTCUSDT&interval={BN_IV[bar]}&limit={min(n + 1, 1000)}")
-            now = _t.time() * 1000
-            rows = [(int(r[0]), *map(float, r[1:5]), int(r[6])) for r in d]
-            closed = [r[:5] for r in rows if r[5] < now]
-            live = rows[-1][:5] if rows and rows[-1][5] >= now else None
-            return closed[-n:], live
-        except Exception:
-            continue
-    raise RuntimeError("binance spot klines unavailable")
+    """omit_okx：現貨 K 線改走 spot_klines（Binance 優先，失敗換備援；非 fapi）。四個週期一次取，避免混用不同來源。"""
+    import spot_klines as SK
+    need = {**NEED, bar: max(n, NEED[bar])}
+    closed, live = SK.closed_live(*SK.get_set({BN_IV[k]: v for k, v in need.items()})[BN_IV[bar]], n)
+    return [b[:5] for b in closed], (live[:5] if live else None)
+def spot_sources():
+    """內部欄位：各週期實際使用的 K 線來源（只進 --json／--levels，不進公開文字）。"""
+    m = sys.modules.get("spot_klines")
+    return m.sources() if m else {}
 def bars(bar, n):
     """Closed bars oldest->newest as (ts,o,h,l,c), plus the live bar (or None)."""
     if _lic("omit_okx", "BTC_OMIT_OKX"): return bars_bn(bar, n)
@@ -254,7 +251,7 @@ def levels_dict(price=None):
         sp = f"壓力 {tgs}｜支撐 {invs}" + (f"、{nxts}" if nxts else "")
         fc_inv = f"4H 跌破 {invs}" + (f"，轉看 {nxts}" if nxts else "")
     return dict(bias=sb["bias"], score=sb["score"], targets=tg, inv=inv, nxt=nxt,
-                fail=sb["fail"], watch=watch, support_pressure=sp, forecast_invalid=fc_inv, price=r["price"])
+                fail=sb["fail"], watch=watch, support_pressure=sp, forecast_invalid=fc_inv, price=r["price"], spot_kline=spot_sources())
 def rvw_line():
     import subprocess
     try:
@@ -558,6 +555,7 @@ if __name__ == "__main__":
             sys.exit(0)
         if "--forecast" in sys.argv: print(forecast(p)); sys.exit(0)
         s, r = section(p)
+        r["spot_kline"] = spot_sources()
         print(json.dumps(r, ensure_ascii=False) if "--json" in sys.argv else s)
     except Exception as e:
         print("fengge skipped:", e, file=sys.stderr)

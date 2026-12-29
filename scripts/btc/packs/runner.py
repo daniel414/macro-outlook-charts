@@ -10,7 +10,7 @@
   runner.py alerts      等同 sched/mech_jobs.py check：沒有異常只印 NO_ALERT。
 不 import publish_btc.py、short_model.py、midlong_model.py，一律以腳本執行。不推 LINE。
 """
-import argparse, json, os, re, shutil, subprocess, sys, time, datetime as dt
+import argparse, json, os, re, shutil, subprocess, sys, time, uuid, datetime as dt
 ROOT = "/workspace/btc-sentiment"
 PY_ = os.path.join(ROOT, ".venv/bin/python")
 MR = "/home/box/shared/morning-report/btc.md"
@@ -197,6 +197,15 @@ def verify_btc(text_summary, text_fc):
     if not re.search(r"\d{2}/\d{2} \d{2}:\d{2} \(UTC\+8\)", allt): probs.append("時間格式不是 MM/DD HH:MM (UTC+8)")
     return probs
 
+def forecast_state(run_id):
+    """讀 publish_btc.py 寫的內部狀態檔，只認 run_id 相同（同一次執行）的。回傳 (部分缺漏說明或 "", 問題清單)。"""
+    st = jl(os.path.join(ROOT, "out/publish/forecast_status.json")) or {}
+    if not run_id or st.get("run_id") != run_id: return "", ["預測內部狀態檔不是本次執行寫的"]
+    if st.get("fengge") == "ok": return "", []
+    desc = " ".join(f"{k}={st.get(k)}" for k in ("fengge", "short", "midlong"))
+    if st.get("result") == "partial" and "missing" not in (st.get("short"), st.get("midlong")): return desc, []
+    return "", ["預測段落不齊 " + desc]
+
 def verify_onchain(t):
     probs = []
     if not t.strip(): probs.append("鏈上文字是空的")
@@ -252,16 +261,18 @@ def publish(job, d, scratch, text):
         for t in targets:
             if os.path.exists(t): saved[t] = (open(t, "rb").read(), os.stat(t).st_mtime)
     try:
-        rc, so, se = sh(cmd, timeout=1200)
+        run_id = uuid.uuid4().hex
+        rc, so, se = sh(cmd, timeout=1200, env={"BTC_PUBLISH_RUN_ID": run_id})
     finally:
         for t, (b, mt) in saved.items():
             open(t, "wb").write(b); os.utime(t, (mt, mt))
     print((so[-1500:] if so else "")); print("\n".join(l for l in se.splitlines() if not l.startswith("PRICE_SOURCE"))[-1200:], file=sys.stderr)
     print(f"PUBLISH {job} rc={rc} {'(dry-run)' if scratch else ''}")
     if rc != 0: return rc
-    probs = []
+    probs, partial = [], ""
     if job == "btc":
-        probs = verify_btc(rd(os.path.join(ROOT, "out/publish/summary_send.txt")), rd(os.path.join(ROOT, "out/publish/forecast_send.txt")))
+        partial, probs = forecast_state(run_id)
+        probs += verify_btc(rd(os.path.join(ROOT, "out/publish/summary_send.txt")), rd(os.path.join(ROOT, "out/publish/forecast_send.txt")))
         if bl and bl not in rd(os.path.join(ROOT, "out/publish/summary_send.txt")): probs.append("盤整突破行沒有出現在發布摘要")
     elif job == "onchain":
         probs = verify_onchain(so)
@@ -274,7 +285,7 @@ def publish(job, d, scratch, text):
     if scratch and job == "btc":
         # dry-run 會覆寫 out/publish 送出檔，這裡不還原（本機暫存，非正式發布內容）
         pass
-    print(f"VERIFY {job} {'OK' if not probs else 'FAIL ' + '；'.join(probs)}")
+    print(f"VERIFY {job} {'FAIL ' + '；'.join(probs) if probs else 'PARTIAL ' + partial if partial else 'OK'}")
     if not scratch and bl and not probs and job == "btc":
         os.remove(BREAKOUT_PENDING); print("BREAKOUT_PENDING cleared")
     return 1 if probs else 0

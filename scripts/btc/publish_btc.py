@@ -707,16 +707,65 @@ MODEL_RE = r"\n*" + re.escape(DIV) + r"\n【(?:短線)?交易模型】.*?(?=\n\n
 def strip_model(text):
     """Drop 【交易模型】 from the data message (it now lives in forecast_text)."""
     return re.sub(MODEL_RE, "", text, flags=re.S).rstrip()
+FORECAST_STATUS_FILE = os.path.join(HERE, "out/publish/forecast_status.json")
+# 本次預測各段的內部狀態（不進公開文字）。run_id 由 packs/runner.py 以環境變數傳入，用來確認狀態檔是同一次執行寫的
+FORECAST_STATUS = {"fengge": "missing", "fengge_error": "", "spot_kline": {}, "short": "missing", "midlong": "missing"}
+def write_forecast_status(stamp, dry, fc):
+    st = dict(FORECAST_STATUS, run_id=os.environ.get("BTC_PUBLISH_RUN_ID", ""), stamp=stamp, dry_run=bool(dry),
+              written_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+              result="failed" if not fc else "ok" if FORECAST_STATUS["fengge"] == "ok" else "partial")
+    try:
+        tmp = FORECAST_STATUS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh: json.dump(st, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, FORECAST_STATUS_FILE)
+    except OSError as e: print("WARN forecast_status write failed:", e, file=sys.stderr)
+    print("FORECAST_STATUS", json.dumps(st, ensure_ascii=False), file=sys.stderr)
+    return st
+PARTIAL_MSG = "預測部分缺漏：fengge 交易模型沒有產出，已用短線與中長期模型照常發布"
+def alert_partial(st, dry, alerts_path=None, flag_path=None):
+    """部分缺漏寫進 state/mech_alerts.json（沿用 sched/mech_jobs.py add_alert）；dry-run 只印 stderr。任何失敗都不擋發布。"""
+    if st.get("result") != "partial": return
+    detail = {k: st.get(k) for k in ("stamp", "fengge_error", "short", "midlong")}
+    if dry:
+        print("ALERT_DRY_RUN [btc_forecast]", PARTIAL_MSG, json.dumps(detail, ensure_ascii=False), file=sys.stderr); return
+    try:
+        import importlib.util
+        sp = importlib.util.spec_from_file_location("mech_jobs", os.path.join(HERE, "sched", "mech_jobs.py"))
+        mj = importlib.util.module_from_spec(sp); sp.loader.exec_module(mj)
+        # 明確給路徑：mech_jobs 的預設路徑寫死正式目錄
+        mj.add_alert("btc_forecast", PARTIAL_MSG, detail, alerts_path or os.path.join(HERE, "state", "mech_alerts.json"),
+                     flag_path or os.path.join(HERE, "state", "mech_alerts.flag"))
+        print("ALERT_WRITTEN [btc_forecast]", PARTIAL_MSG, file=sys.stderr)
+    except Exception as e: print("WARN partial alert failed:", type(e).__name__, e, file=sys.stderr)
+def run_fengge_forecast(price_txt):
+    """fengge_section.py --forecast-compact；失敗回 ""，原因與 K 線來源記進 FORECAST_STATUS。"""
+    try:
+        cmd = [sys.executable, os.path.join(HERE, "fengge_section.py"), "--forecast-compact"] + (["--price", price_txt] if price_txt else [])
+        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=90)
+    except Exception as e:
+        print("fengge forecast failed:", e, file=sys.stderr)
+        FORECAST_STATUS["fengge_error"] = f"{type(e).__name__}: {e}"[-300:]; return ""
+    if r.stderr:   # fengge 失敗時仍 exit 0、stdout 空，原因只在 stderr（BA-27）
+        print(r.stderr.rstrip(), file=sys.stderr)
+    FORECAST_STATUS["spot_kline"] = {iv: s for s, iv in re.findall(r"^SPOT_KLINE source=(\S+) interval=(\S+)", r.stderr or "", re.M)}
+    fc = r.stdout.strip()
+    if fc.startswith("BTC 走勢預測"):
+        FORECAST_STATUS["fengge"] = "ok"; return fc
+    FORECAST_STATUS["fengge_error"] = ((r.stderr or "").strip().splitlines() or [f"exit {r.returncode}, empty output"])[-1][-300:]
+    return ""
 def build_forecast(text, price=None, when=None):
-    """BTC 走勢預測 (fengge_section.py --forecast, run as a script; Daniel 2026-10-24 16:58). "" on failure.
+    """BTC 走勢預測 (fengge_section.py --forecast, run as a script; Daniel 2026-10-24 16:58). 
+    fengge 失敗時改用骨架（標題＋時間現價行＋短線＋中長期模型段落），內部狀態記 missing；短線與中長期這次也都沒成功才回 ""。
     The time line reuses the summary's timestamp so the Worker footer time is identical.
     price／when 傳給 midlong（與已寫好的 short 段），與標題現價同一份。"""
     try:
         head = "\n".join(text.splitlines()[:3])
         m = re.search(r"｜BTC ([\d,]+(?:\.\d+)?)", head)
-        cmd = [sys.executable, os.path.join(HERE, "fengge_section.py"), "--forecast-compact"] + (["--price", m.group(1).replace(",", "")] if m else [])
-        fc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=60).stdout.strip()
-        if not fc.startswith("BTC 走勢預測"): return ""
+        fc = run_fengge_forecast(m.group(1).replace(",", "") if m else None)
+        fengge_ok = bool(fc)
+        if not fengge_ok:   # 骨架：段落標題先放好，下面照原流程用模型段落取代
+            px = m.group(1) if m else f"{price:,.0f}" if price is not None else "-"
+            fc = "BTC 走勢預測\n" + report_when_line(when or datetime.now(), "BTC " + px) + "\n\n【短線】\n\n【中期】\n"
         ts = re.search(r"\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}", text)
         if ts: fc = re.sub(r"\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}", ts.group(0), fc, count=1)
         # 走勢預測「短線」改用 short_model.py；中期、長期由 midlong_voice.json（enabled）控制，環境變數可暫時覆蓋
@@ -731,7 +780,8 @@ def build_forecast(text, price=None, when=None):
             short = open(sp).read().strip()
         if short and short.startswith("【短線】"):
             fc, n = re.subn(r"【短線】(?:數天)?\n.*?(?=\n【中期】)", short.rstrip() + "\n", fc, count=1, flags=re.S)
-            if not n:
+            if n: FORECAST_STATUS["short"] = "ok" if SHORT_RUN["ok"] else "stale"
+            else:
                 print("short_model splice: 找不到【短線】段", file=sys.stderr)
         else:
             print("short_model forecast not used; kept previous short section", file=sys.stderr)
@@ -743,11 +793,17 @@ def build_forecast(text, price=None, when=None):
             if midlong.startswith("【中期】"):
                 fc2, n2 = re.subn(r"【中期】\s*.*\Z", midlong.rstrip() + "\n", fc, count=1, flags=re.S)
                 if n2:
-                    fc = fc2
+                    fc = fc2; FORECAST_STATUS["midlong"] = "ok" if ml_out else "stale"
                 else:
                     print("midlong_model splice: 找不到【中期】段", file=sys.stderr)
             else:
                 print("midlong_model forecast not used; kept previous mid/long section", file=sys.stderr)
+        if not fengge_ok:
+            if "ok" not in (FORECAST_STATUS["short"], FORECAST_STATUS["midlong"]):
+                print("forecast skipped: fengge、短線、中長期這次都沒有可用段落", file=sys.stderr); return ""
+            # 沒被取代的空段落標題拿掉
+            if FORECAST_STATUS["short"] == "missing": fc = fc.replace("【短線】\n\n", "", 1)
+            if FORECAST_STATUS["midlong"] == "missing": fc = re.sub(r"\n*【中期】\s*\Z", "", fc)
         return fc   # no truncation: split into parts instead (Daniel 2026-10-24 17:38)
     except Exception as e:
         print("forecast skipped:", e, file=sys.stderr); return ""
@@ -939,6 +995,7 @@ def main():
     with open(FORECAST_FILE, "w") as fh: fh.write(fc)
     with open(SUMMARY_SEND, "w") as fh: fh.write(text)
     with open(LEAD_SEND, "w") as fh: fh.write(lead)
+    alert_partial(write_forecast_status(stamp, a.dry_run, fc), a.dry_run)
     fparts = write_forecast_parts(fc)
     merged = merge_summary(fc, text) != text
     print(text)
