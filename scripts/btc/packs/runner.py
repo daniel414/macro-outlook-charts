@@ -238,7 +238,7 @@ def verify_onchain(t):
     if not t.strip(): probs.append("鏈上文字是空的")
     for b in ("現價來源", "台北時間", "已移除"):
         if b in t: probs.append(f"出現禁用字 {b}")
-    if "(UTC+8)" not in t: probs.append("時間沒有 (UTC+8)")
+    if re.search(r"UTC|GMT|台北時間|時區", t): probs.append("不得出現時區")
     return probs
 
 def charts_sync(scratch):

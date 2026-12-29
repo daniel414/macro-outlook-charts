@@ -43,7 +43,7 @@ def text(A, price, M, now, D):
     if p < v["BBcool"] and p < sup_lo: regime = "熊市延續的弱勢期"
     elif v["AVIV"] < 1: regime = "熊市後段的修復期"
     else: regime = "底部之後的新上升段初期"
-    L = ["BTC 鏈上週期", f"{now:%Y.%m.%d} {now:%H:%M} (UTC+8)｜BTC {n0(p)}", "", f"目前週期位置：{regime}。", SEP, "【週期時間】",
+    L = ["BTC 鏈上週期", f"{now:%Y.%m.%d} {now:%H:%M}｜BTC {n0(p)}", "", f"目前週期位置：{regime}。", SEP, "【週期時間】",
          f"・前高在 {ymd(c['top'])} 的 {n0(c['topP'])}，到今天 {c['days']} 天。過去三輪的底都落在前高後 {min(x['days'] for x in past)}～{max(x['days'] for x in past)} 天，"
          + "、".join(f"{x['bot'].year} 年那次跌了 {x['dd']*100:.0f}%" for x in past) + "。",
          f"・這輪目前的低點是 {ymd(c['low'])} 的 {n0(c['lowP'])}，離前高 {c['lowdays']} 天，跌了 {c['dd']*100:.0f}%。", SEP, "【底部深度比較】",
@@ -215,7 +215,7 @@ def charts(D, A, H, outdir, now, price):
         f.text(.93, .955, f"資料日 {dd:%Y.%m.%d}", ha="right", fontsize=13, color="#a3a3a3")
         p = os.path.join(outdir, name); f.savefig(p); plt.close(f); paths.append(p)
     f = plt.figure(figsize=(32, 30), dpi=100)
-    f.text(.03, .985, f"BTC 鏈上週期　{now:%Y.%m.%d} {now:%H:%M} (UTC+8)｜BTC {price:,.0f}", fontsize=34, fontweight="bold", va="top")
+    f.text(.03, .985, f"BTC 鏈上週期　{now:%Y.%m.%d} {now:%H:%M}｜BTC {price:,.0f}", fontsize=34, fontweight="bold", va="top")
     f.text(.97, .985, f"資料日 {dd:%Y.%m.%d}", fontsize=18, color="#a3a3a3", va="top", ha="right")
     G = f.add_gridspec(4, 2, height_ratios=[1.5, 1, 1, 1], left=.045, right=.965, top=.95, bottom=.025, hspace=.16, wspace=.12)
     for r, (L, R) in enumerate([(d_cost, d_price_risk), (d_sth, d_risk), (d_psip, d_aviv), (d_sthnupl, d_mvrvz)]):
@@ -234,12 +234,12 @@ def charts(D, A, H, outdir, now, price):
 def check_all(T):
     # 2026-12-08：標題列「… HH:MM (UTC+8)｜BTC 現價」的現價不是關鍵價位；現價貼近長期持有者成本（差 60 美元內）時，
     # 「價位重複」會誤擋發布。價位重複只比對內文的價位，其餘檢查仍看全文。
-    hdr = re.search(r"^.*\d{1,2}:\d{2} \(UTC\+8\)｜BTC [\d,]+.*$", T, re.M)
+    hdr = re.search(r"^.*\d{1,2}:\d{2}(?: \(UTC\+8\))?｜BTC [\d,]+.*$", T, re.M)
     body_T = T.replace(hdr.group(0), "", 1) if hdr else T
     errs, warns, prices = S0.check(T)
     body_errs = S0.check(body_T)[0]
     errs = [e for e in errs if not e.startswith("價位重複：") or e in body_errs]
-    body = re.sub(r"\d{4}\.\d{2}\.\d{2} \d{1,2}:\d{2} \(UTC\+8\)", "", T)
+    body = re.sub(r"\d{4}\.\d{2}\.\d{2} \d{1,2}:\d{2}(?: \(UTC\+8\))?", "", T)
     body = re.sub(r"\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}|\d{4} 年|\d+ 月|\d+ 日|\d+ 年期|MA\d+|30 日均值|30 天|60 天|\d+～\d+ 天|\d+ 天", "", body)
     nums = re.findall(r"(?<![\d.])[+\-]?\d+(?:[.,]\d+)*%?", body)
     norm = [x.lstrip("+") for x in nums]
