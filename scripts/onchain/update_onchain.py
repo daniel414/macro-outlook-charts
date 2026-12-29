@@ -88,5 +88,10 @@ def main():
                                                "cycle_low", "cycle_low_date", "ath", "ath_date", "stood_sth", "stood_sth_date", "sth_bbz")}
     j["watch"] = R["watch"]
     sha = gh_put("btc/onchain_latest.json", json.dumps(j, ensure_ascii=False, indent=1).encode(), "btc onchain latest " + stamp)
+    try:
+        import watch_notify
+        watch_notify.after_publish(j, sha)
+    except Exception as e:
+        print("onchain watch：發布後檢查失敗：" + type(e).__name__, file=sys.stderr)
     prune(); print("published", sha, j["image_url"], file=sys.stderr)
 if __name__ == "__main__": main()
