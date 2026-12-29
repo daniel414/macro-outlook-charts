@@ -298,7 +298,7 @@ def make_cards(D, A, imgdir):
     """卡片失敗不擋報告：記錄錯誤並回傳空清單，讓 Worker 退回舊回覆。"""
     try:
         import onchain_cards
-        return onchain_cards.produce_cards(D, A, imgdir)
+        return onchain_cards.produce_cards_v2(D, A, imgdir)
     except Exception as e:
         print(f"WARN 卡片產生失敗，本次不附卡片：{type(e).__name__}: {e}", file=sys.stderr); return []
 

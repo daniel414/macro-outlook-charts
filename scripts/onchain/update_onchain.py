@@ -4,7 +4,8 @@
 data/backups/onchain_launch_20261117/golive_1128/update_onchain.py。
 產出：onchain_text.txt、onchain_summary.png（兩排總覽）、charts/（單張圖）、onchain_state.json（midlong 讀）、
 <ROOT>/out/onchain_alert_state.json（內部通知用，不推播 LINE），並發布 btc/onchain_latest.json + jpg 到媒體 repo（保留最近 60 份）。
-另有 charts/cards/ 的 8 張卡片，發布時寫進 onchain_latest.json 的 cards；卡片失敗不擋發布。
+另有 charts/cards/ 的 9 張卡片，發布時寫進 onchain_latest.json 的 cards；卡片失敗不擋發布。
+本次卡片的中繼資料另存 charts/cards/cards.json（dry-run 也寫），給 packs/runner.py 驗證。
 不 import publish_btc.py / short_model.py / midlong_model.py。
 用法：update_onchain.py [--dry-run]"""
 import argparse, base64, json, os, re, shutil, sys, time
@@ -55,11 +56,24 @@ def pinned(sha, path):
     print("WARN pinned: could not verify " + path + ", using raw URL anyway", file=sys.stderr)
     return raw
 CARD_PRE = "btc_onchain_card_"
-CARD_RE = re.compile(r"^btc_onchain_card_\d\d_[a-z]+_(\d{8}_\d{4})(_preview)?\.jpg$")
-CARD_COUNT, CARD_BUDGET = 8, 300   # 超過這個秒數就不再上傳下一張，避免拖到備援的 900 秒逾時
+CARD_RE = re.compile(r"^btc_onchain_card_\d\d_[a-z][a-z0-9_]*_(\d{8}_\d{4})(_preview)?\.jpg$")
+CARD_COUNT, CARD_BUDGET = 9, 300   # 超過這個秒數就不再上傳下一張，避免拖到備援的 900 秒逾時
+CARD_KEYS = ("id", "order", "title", "headline", "subtitle", "data_date", "link_url", "link_anchor_planned")
+CARDS_META = os.path.join(HERE, "charts", "cards", "cards.json")
+
+def write_cards_meta(cards, mode):
+    """把本次卡片的中繼資料寫到 CARDS_META。run_id 讓 runner 分辨是不是這次執行寫的；寫不進去只警告，不擋發布。"""
+    try:
+        keep = CARD_KEYS + ("image_url", "preview_url")
+        j = {"run_id": os.environ.get("BTC_PUBLISH_RUN_ID"), "mode": mode, "generated": datetime.now().isoformat(timespec="seconds"),
+             "cards": [{k: c[k] for k in keep if k in c} for c in cards]}
+        os.makedirs(os.path.dirname(CARDS_META), exist_ok=True); tmp = CARDS_META + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f: json.dump(j, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, CARDS_META)
+    except Exception as e: print(f"WARN 卡片中繼資料寫入失敗：{type(e).__name__}: {e}", file=sys.stderr)
 
 def publish_cards(cards, stamp, outdir):
-    """8 張卡片轉 JPEG 並上傳，回傳 onchain_latest.json 的 cards；任何問題都回傳空清單，不擋發布。"""
+    """9 張卡片轉 JPEG 並上傳，回傳 onchain_latest.json 的 cards；任何問題都回傳空清單，不擋發布。"""
     if len(cards) != CARD_COUNT:
         print(f"WARN 卡片只有 {len(cards)} 張，本次不發布卡片", file=sys.stderr); return []
     try:
@@ -78,7 +92,7 @@ def publish_cards(cards, stamp, outdir):
             with open(f, "rb") as fh: data = fh.read()
             return pinned(gh_put(path, data, "btc onchain card " + os.path.basename(f)), path)
         for c, big, small in files:
-            out.append({**{k: c[k] for k in ("id", "order", "title", "headline", "subtitle", "data_date")}, "image_url": up(big), "preview_url": up(small)})
+            out.append({**{k: c[k] for k in CARD_KEYS}, "image_url": up(big), "preview_url": up(small)})
         return out
     except Exception as e:
         print(f"WARN 卡片發布失敗，本次不附卡片：{type(e).__name__}: {e}", file=sys.stderr); return []
@@ -114,7 +128,7 @@ def main():
     od = os.path.join(O.ROOT, "out"); os.makedirs(od, exist_ok=True)
     json.dump(R["alert"], open(os.path.join(od, "onchain_alert_state.json"), "w"), ensure_ascii=False, indent=1)
     print(T); print("fresh:", R["fresh"], "data date:", R["state"]["data_date"], "alert cross:", R["alert"]["crossed"], file=sys.stderr)
-    if a.dry_run: return
+    if a.dry_run: write_cards_meta(R["cards"], "dry-run"); return
     from PIL import Image
     now = R["now"]; stamp = now.strftime("%Y%m%d_%H%M"); pd_ = os.path.join(HERE, "publish"); os.makedirs(pd_, exist_ok=True)
     im = Image.open(png).convert("RGB"); jb = os.path.join(pd_, f"btc_onchain_{stamp}.jpg"); im.save(jb, "JPEG", quality=92, optimize=True)
@@ -130,6 +144,7 @@ def main():
     cards = publish_cards(R["cards"], stamp, pd_)
     if cards: j["cards"], j["cards_data_date"] = cards, R["state"]["data_date"]
     sha = gh_put("btc/onchain_latest.json", json.dumps(j, ensure_ascii=False, indent=1).encode(), "btc onchain latest " + stamp)
+    write_cards_meta(cards, "publish")   # 記的是實際發布出去的卡片，卡片沒發成就是空清單
     try:
         import watch_notify
         watch_notify.after_publish(j, sha)

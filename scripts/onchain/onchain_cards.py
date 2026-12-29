@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""/btccheckonchain 的 8 張橫式卡片。由 onchain_six.produce() 呼叫，不單獨發布。
+import json
+"""/btccheckonchain 的橫式卡片。正式流程由 onchain_six.make_cards() 呼叫 produce_cards_v2()（9 張，BA-37），不單獨發布。
+舊 8 張（produce_cards、_render）保留供比對與退回；成本帶總覽由兩邊共用 cost_headline()、cost_card()。
 版型、結論句規則（RULES、conclusions）取自已核准的預覽腳本 preview_onchain_carousel.py，措辭不要改。
 只用資料日 A["today"]（含）以前的資料；任何一張做不出來就丟例外，由呼叫端退回舊圖文。"""
-import math,re,sys
+import math,os,re,shutil,sys,tempfile,time
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -17,7 +19,7 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from matplotlib.text import Text
 import onchain_six as O
-from onchain_selfchart import load_site_json
+from onchain_selfchart import load_site_json,SITE_LOCAL,SITE_URL
 
 BG="#050505";FG="#f5f5f5";MUTED="#b8b8b8"
 GREEN="#4ade80";RED="#f87171"
@@ -57,6 +59,12 @@ def trend(a,b,tol,up,down,flat):
     d=a-b
     return up if d>tol+1e-12 else down if d< -tol-1e-12 else flat
 
+def cost_headline(p,c,p0,c0):
+    """成本帶總覽的結論句：p、c 為資料日收盤與短期持有者成本，p0、c0 為 7 日前。"""
+    if p<c:return "價格仍在短期持有者成本之下" if p0<c0 else "價格比一週前轉弱，已低於短期持有者成本"
+    if p>c:return "價格仍在短期持有者成本之上" if p0>c0 else "價格比一週前轉強，已高於短期持有者成本"
+    return "價格與短期持有者成本相同"
+
 def conclusions(x):
     out={}
     r,r0=x["RISK"],x["RISK_7"]
@@ -65,10 +73,7 @@ def conclusions(x):
     phrases={"低風險":"BTC 處於低風險區","偏低":"BTC 風險偏低","中性":"BTC 風險處於中性區","偏高":"BTC 風險偏高","高風險":"BTC 處於高風險區"}
     out["risk"]=phrases[zone]+"，"+rt
 
-    p,c=x["P"],x["STHRP"];p0,c0=x["P_7"],x["STHRP_7"]
-    if p<c:out["cost"]="價格仍在短期持有者成本之下" if p0<c0 else "價格比一週前轉弱，已低於短期持有者成本"
-    elif p>c:out["cost"]="價格仍在短期持有者成本之上" if p0>c0 else "價格比一週前轉強，已高於短期持有者成本"
-    else:out["cost"]="價格與短期持有者成本相同"
+    out["cost"]=cost_headline(x["P"],x["STHRP"],x["P_7"],x["STHRP_7"])
 
     ps=x["cost_pcts"]
     hi=sum(v>0 for v in ps);lo=sum(v<0 for v in ps);eq=sum(v==0 for v in ps)
@@ -326,6 +331,30 @@ class Card:
         return dict(id=self.key,order=self.index,title=self.name,headline=self.headline,subtitle=self.subtitle,
                     data_date=str(self.dd.date()),path=str(out/name))
 
+def cost_card(index,raw,A,headline):
+    """成本帶總覽：舊 8 張與 v2 共用同一份繪圖，回傳尚未存檔的 Card。"""
+    dd=A["today"];D=raw.loc[:dd]
+    S=lambda k:D[k].dropna().loc["2018-01-01":dd]
+    c=Card("cost",index,"成本帶總覽",headline,"BTC 價格與不同持有者的平均成本，價格每格按倍數增加",dd)
+    ac=c.axis()
+    cp=S("P");c.line(ac,cp,"#ffffff","價格",lw=1.15,zorder=5)
+    costlines=[("STHRP","#f472b6","短期持有者成本","短期"),("TMM","#9d86ff","真實市場均價","真實均價"),
+               ("RP","#f5a623","已實現價格","已實現"),("LTHRP","#2dd4bf","長期持有者成本","長期")]
+    for k,col,lab,_ in costlines:c.line(ac,S(k),col,lab,lw=1.05)
+    ac.set_yscale("log");ac.yaxis.set_major_locator(tk.FixedLocator([3000,10000,30000,100000]))
+    ac.yaxis.set_major_formatter(tk.FuncFormatter(lambda val,_:money(val)));ac.yaxis.set_minor_locator(tk.NullLocator())
+    low=pd.Timestamp(A["cur"]["low"])
+    if low<=dd:
+        ac.axvline(num(low),color="#94a3b8",ls=":",lw=.8)
+        ac.annotate("這輪低點",(num(low),.035),xycoords=("data","axes fraction"),xytext=(-8,0),textcoords="offset points",
+                    ha="right",va="bottom",color="#d4d4d4",fontsize=18)
+    else:print(f"WARN card cost：這輪低點 {low.date()} 晚於資料日 {dd.date()}，不畫低點標記",file=sys.stderr)
+    c.time(ac,"2018-01-01")
+    c.legend([("BTC 價格","#ffffff")]+[(lab,col) for _,col,lab,_ in costlines])
+    c.end(ac,cp,"BTC "+money(cp.iloc[-1]),"#ffffff",True)
+    for k,col,lab,short in costlines:c.end(ac,S(k),short+" "+money(D.loc[dd,k]),col)
+    return c
+
 def _render(raw,A,out):
     dd=A["today"];week=dd-pd.Timedelta(days=7)
     D=raw.loc[:dd].copy()
@@ -402,24 +431,7 @@ def _render(raw,A,out):
            c.text(right,8.14,"1  高風險",fontsize=16,color=MUTED,ha="right")]
     c.risk_bar=(risk_bars,marks)
 
-    c=new("cost","成本帶總覽","BTC 價格與不同持有者的平均成本，價格每格按倍數增加")
-    ac=c.axis()
-    cp=S("P","2018-01-01");c.line(ac,cp,"#ffffff","價格",lw=1.15,zorder=5)
-    costlines=[("STHRP","#f472b6","短期持有者成本","短期"),("TMM","#9d86ff","真實市場均價","真實均價"),
-               ("RP","#f5a623","已實現價格","已實現"),("LTHRP","#2dd4bf","長期持有者成本","長期")]
-    for k,col,lab,_ in costlines:c.line(ac,S(k,"2018-01-01"),col,lab,lw=1.05)
-    ac.set_yscale("log");ac.yaxis.set_major_locator(tk.FixedLocator([3000,10000,30000,100000]))
-    ac.yaxis.set_major_formatter(usd);ac.yaxis.set_minor_locator(tk.NullLocator())
-    low=pd.Timestamp(A["cur"]["low"])
-    if low<=dd:
-        ac.axvline(num(low),color="#94a3b8",ls=":",lw=.8)
-        ac.annotate("這輪低點",(num(low),.035),xycoords=("data","axes fraction"),xytext=(-8,0),textcoords="offset points",
-                    ha="right",va="bottom",color="#d4d4d4",fontsize=18)
-    else:print(f"WARN card cost：這輪低點 {low.date()} 晚於資料日 {dd.date()}，不畫低點標記",file=sys.stderr)
-    c.time(ac,"2018-01-01")
-    c.legend([("BTC 價格","#ffffff")]+[(lab,col) for _,col,lab,_ in costlines])
-    c.end(ac,cp,"BTC "+money(cp.iloc[-1]),"#ffffff",True)
-    for k,col,lab,short in costlines:c.end(ac,S(k,"2018-01-01"),short+" "+money(D.loc[dd,k]),col)
+    cards.append(cost_card(len(cards)+1,raw,A,heads["cost"]))
 
     c=new("distance","成本帶距離",f"BTC 當日收盤 {money(price)} 與同日四項成本比較")
     ad=c.axis(top=2.0,bottom=8.05,left=.04,right=.96);ad.set_xlim(0,1);ad.set_ylim(0,4);ad.axis("off")
@@ -530,3 +542,475 @@ def produce_cards(D,A,imgdir):
         clear();raise
     finally:
         for n in set(plt.get_fignums())-before:plt.close(n)
+
+
+# ===== v2 九張卡片（BA-37，2026-12-29 核准）：正式入口 produce_cards_v2，預覽入口 main_v2 =====
+V2_ASTRO=Path("/workspace/4dan-site/web/src/pages/zh-tw/btc/index.astro")
+V2_BASE="https://4dan.app/zh-tw/btc/#"
+V2_IDS=["hist_risk","cost","puell","mvrv","mvrvz","fees","terminal","mctc","mctc_minor"]
+V2_DEFAULT_WEIGHTS={"puell":1,"mvrv":1,"mvrvz":1,"fees":1,"terminal":1,"mctc":1,"mctc_minor":1,"rhodl":0,"supply":0}
+# 已在網站確認存在的錨點；V2_PLANNED 是網站之後要補上的專屬錨點。
+V2_LINKS={"hist_risk":"onchain-historical-risk","cost":"lost","mvrv":"mvrv-bands","mvrvz":"mvrv-z","fees":"fees"}
+V2_PLANNED={"puell":"puell-multiple","mvrv":"mvrv","terminal":"terminal-price","mctc":"mctc","mctc_minor":"mctc-micro"}
+V2_LEVELS=[(0.2,"低檔"),(0.4,"偏低"),(0.6,"中間"),(0.8,"偏高"),(1.01,"高檔")]
+_V2_CACHE={}              # stem -> (obj, 來源, 最後日期)；每次產生卡片前清空
+_V2_NET={"down":False}    # 這次執行已確認網站連不上或被擋，就不再逐檔嘗試
+
+def _v2_last(obj):
+    """資料檔的最後日期（YYYY-MM-DD）；一般序列看最後一點，複合資料看 asOf。認不得就回空字串。"""
+    if not isinstance(obj,dict):return ""
+    pts=obj.get("points")
+    return str((pts[-1].get("time") if pts else obj.get("asOf")) or "")[:10]
+
+def _v2_dirs():
+    dirs=[]
+    for d in (os.environ.get("ONCHAIN_DATA_DIR"),SITE_LOCAL,Path(__file__).resolve().parent/"site_data"):
+        if d and Path(d).resolve() not in dirs:dirs.append(Path(d).resolve())
+    return dirs
+
+def _v2_fetch(stem):
+    """讀網站公開資料檔（不帶任何權杖）；失敗回 None，由本機檔接手。"""
+    if _V2_NET["down"]:return None
+    import requests
+    for i in range(2):
+        try:
+            r=requests.get(SITE_URL+stem+".json",timeout=30,headers={"User-Agent":"4dan-fallback-onchain/1.0"})
+            if r.status_code==200:return r.json()
+        except ValueError:
+            print("v2 remote miss",stem,"內容不是 JSON",file=sys.stderr);return None
+        except requests.RequestException as e:
+            print("v2 remote miss",stem,type(e).__name__,file=sys.stderr);_V2_NET["down"]=True;return None
+        if r.status_code in (429,500,502,503,504) and i==0:
+            time.sleep(2);continue
+        print("v2 remote miss",stem,"HTTP",r.status_code,file=sys.stderr)
+        if r.status_code in (401,403):_V2_NET["down"]=True
+        return None
+
+def _v2_json(stem):
+    """v2 專用讀取器：本機各目錄與網站之中取日期最新的一份，同日取排在前面的。都沒有就丟例外。"""
+    if stem not in _V2_CACHE:
+        cands=[]
+        for d in _v2_dirs():
+            try:obj=json.loads((d/(stem+".json")).read_text(encoding="utf-8"))
+            except FileNotFoundError:continue
+            except (OSError,ValueError) as e:
+                print("v2 local miss",stem,d,type(e).__name__,file=sys.stderr);continue
+            cands.append((_v2_last(obj),str(d),obj))
+        obj=_v2_fetch(stem)
+        if obj is not None:cands.append((_v2_last(obj),"site",obj))
+        cands=[c for c in cands if c[0]]
+        if not cands:raise RuntimeError("沒有資料 "+stem)
+        last,src,obj=max(cands,key=lambda c:c[0])
+        _V2_CACHE[stem]=(obj,src,last)
+    return _V2_CACHE[stem][0]
+
+def _v2_series(stem):
+    pts=_v2_json(stem)["points"]
+    s=pd.Series({pd.Timestamp(p["time"][:10]):p["value"] for p in pts if p.get("value") is not None},dtype=float).sort_index()
+    return s[np.isfinite(s)]
+
+def compute_composite(bundle,weights,ma=0,renorm=False):
+    """逐行對照網站 src/lib/chart/compositeRisk.ts 的 computeComposite。"""
+    ids=[c["id"] for c in bundle["components"]]
+    n=len(bundle["dates"])
+    avg=[]
+    for i in range(n):
+        s=0.0;w=0.0
+        for cid in ids:
+            wt=weights.get(cid,1)
+            if wt<=0:continue
+            col=bundle["risk"].get(cid)
+            v=col[i] if col is not None and i<len(col) else None
+            if v is None or (isinstance(v,float) and math.isnan(v)):continue
+            s+=v*wt;w+=wt
+        avg.append(s/w if w>0 else None)
+    def smooth(col,ln):
+        if not ln or ln<2:return col
+        out=[None]*len(col)
+        for i in range(len(col)):
+            if i<ln-1:continue
+            win=col[i-ln+1:i+1]
+            if any(v is None for v in win):continue
+            out[i]=sum(win)/ln
+        return out
+    avg=smooth(avg,ma)
+    if renorm:
+        vals=[v for v in avg if v is not None]
+        if vals:
+            lo=min(vals);hi=max(vals);span=hi-lo
+            avg=[None if v is None else (0.5 if span==0 else (v-lo)/span) for v in avg]
+    return pd.Series(avg,index=pd.to_datetime(bundle["dates"]),dtype=float)
+
+def _v2_astro():
+    """網站頁面原始碼；備援環境沒有這個檔，回 None 並改用程式內寫好的權重與連結。"""
+    try:return V2_ASTRO.read_text(encoding="utf-8")
+    except OSError:return None
+
+def _v2_site_weights():
+    """從 index.astro 讀 HIST_RISK 的 defaultWeight，用來確認與寫死的預設一致；讀不到就用寫死的預設。"""
+    t=_v2_astro()
+    if t is None:return dict(V2_DEFAULT_WEIGHTS)
+    try:blk=t.split("compositeRisk: {",1)[1].split("components: [",1)[1].split("]",1)[0]
+    except IndexError:blk=""
+    got={m[0]:float(m[1]) for m in re.findall(r"id:\s*'([^']+)'.*?defaultWeight:\s*([\d.]+)",blk)}
+    if not got:
+        print("WARN v2：index.astro 找不到預設權重，改用程式內的預設",file=sys.stderr);return dict(V2_DEFAULT_WEIGHTS)
+    return got
+
+def _v2_link(key,astro):
+    """回傳 (link_url, link_anchor_planned)。有網站原始碼時再確認一次錨點還在。"""
+    anchor=V2_LINKS.get(key)
+    if anchor and astro is not None and f'id="{anchor}"' not in astro:
+        print(f"WARN v2：網站頁面找不到錨點 {anchor}，{key} 這次不附連結",file=sys.stderr);anchor=None
+    return (V2_BASE+anchor if anchor else None),V2_PLANNED.get(key)
+
+def _v2_cost_headline(raw,A):
+    dd=A["today"];week=dd-pd.Timedelta(days=7)
+    vals=[float(raw.loc[dd,"P"]),float(raw.loc[dd,"STHRP"])]+[float(raw[k].dropna().loc[:week].iloc[-1]) for k in ("P","STHRP")]
+    # 缺值會讓比較式默默落到錯的結論句，先擋下。
+    if not all(math.isfinite(q) for q in vals):raise RuntimeError(f"資料日 {dd.date()} 或 7 日前缺少價格或短期持有者成本")
+    return cost_headline(*vals)
+
+def _v2_pct_level(sr,dd):
+    h=sr.loc["2011-01-01":dd]
+    p=float((h<=h.iloc[-1]).mean())
+    return next(lab for m,lab in V2_LEVELS if p<m),p
+
+def _v2_week(sr,dd):
+    return float(sr.loc[:dd-pd.Timedelta(days=7)].iloc[-1])
+
+def _v2_trend(sr,dd,tol):
+    return trend(float(sr.loc[:dd].iloc[-1]),_v2_week(sr,dd),tol,"比一週前上升","比一週前下降","與一週前相近")
+
+def _v2_setup_fonts():
+    have={f.name for f in fm.fontManager.ttflist}
+    font=next((f for f in ["Noto Sans CJK TC","Noto Sans CJK JP","Noto Serif CJK TC"] if f in have),None)
+    if font is None:raise RuntimeError("找不到中文字型")
+    plt.rcParams.update({"font.family":[font],"font.size":19,"font.weight":"normal",
+        "text.color":FG,"axes.labelcolor":FG,"xtick.color":MUTED,"ytick.color":MUTED,
+        "lines.linewidth":1,"figure.facecolor":BG,"axes.facecolor":BG,"savefig.facecolor":BG,
+        "legend.frameon":False,"axes.unicode_minus":False})
+
+def _v2_price_axis(c,b,p,label_prefix="$"):
+    b.set_yscale("log")
+    b.set_ylim(p.min()*.8,p.max()*1.3)
+    ticks=[t for t in [1,3,10,30,100,300,1000,3000,10000,30000,100000,300000] if p.min()*.8<=t<=p.max()*1.3]
+    b.yaxis.set_major_locator(tk.FixedLocator(ticks));b.yaxis.set_minor_locator(tk.NullLocator())
+    b.yaxis.set_major_formatter(tk.FuncFormatter(lambda val,_:money(val)))
+
+def _v2_render(out,D,A):
+    bundle=_v2_json("bv-onchain-composite-risk")
+    asof=pd.Timestamp(bundle["asOf"])
+    site_w=_v2_site_weights()
+    if {k:float(v) for k,v in site_w.items()}!={k:float(v) for k,v in V2_DEFAULT_WEIGHTS.items()}:
+        raise RuntimeError(f"網站預設權重和預期不同：{site_w}")
+    comp=compute_composite(bundle,V2_DEFAULT_WEIGHTS).loc[:asof].dropna()
+    all9=compute_composite(bundle,{k:1 for k in V2_DEFAULT_WEIGHTS}).loc[:asof]
+    checks=[]
+    lat=bundle["latest"]
+    checks.append(("latest.average(9 成分)",float(lat["average"]),float(all9.loc[pd.Timestamp(lat["date"])])))
+    for t,cp in bundle.get("checkpoints",{}).items():
+        checks.append((f"checkpoint {t}",float(cp["average"]),float(all9.loc[pd.Timestamp(t)])))
+    bad=[c for c in checks if not abs(c[1]-c[2])<=1e-6]
+    if bad:raise RuntimeError(f"綜合值與網站 JSON 不一致：{bad}")
+    latest_comp=bundle["latest"]["components"]
+    if latest_comp.get("mctc_minor") is None:raise RuntimeError("綜合資料沒有 mCTC 的最新風險值")
+
+    price=_v2_series("btc-daily")
+    raw={
+        "puell":_v2_series("bv-puell"),
+        "mvrv":_v2_series("bv-mvrv"),
+        "mvrvz":_v2_series("bv-mvrv-z"),
+        "fees":_v2_series("cm-fee-usd"),
+        "terminal":_v2_series("bv-top-terminal"),
+        "mctc":(_v2_series("bv-market-cap")/_v2_series("bv-thermo-cap")).dropna(),
+        "mctc_minor":_v2_series("bv-mctc"),
+    }
+    lr=bundle["latest"]["raw"]
+    rawchk={}
+    for k in ["puell","mvrv","mvrvz","mctc","mctc_minor"]:
+        a=float(raw[k].loc[pd.Timestamp(lat["date"])]);b=float(lr[k])
+        rawchk[k]=(b,a)
+        if abs(a-b)>1e-6*max(1,abs(b)):raise RuntimeError(f"{k} 原始值和網站 latest.raw 不一致：{a} vs {b}")
+    for k,s in raw.items():
+        if (asof-s.index[-1]).days>3:raise RuntimeError(f"{k} 最後資料 {s.index[-1].date()} 落後太多")
+    if comp.index[-1]!=asof:raise RuntimeError("綜合值最後日期不是 asOf")
+
+    _v2_setup_fonts()
+    usd=tk.FuncFormatter(lambda val,_:money(val))
+    X=lambda sr:mdates.date2num(sr.index.to_pydatetime())
+    cards=[]   # (Card, meta)
+    order=[0]
+    def new(key,name,headline,sub,dd):
+        order[0]+=1
+        c=Card(key,order[0],name,headline,sub,dd);cards.append(c);return c
+
+    # 1 鏈上指標歷史風險
+    dd=comp.index[-1]
+    zone=O.risk_zone(float(comp.iloc[-1]))[1]
+    zphrase={"低風險":"綜合風險處於低檔","偏低":"綜合風險偏低","中性":"綜合風險處於中性區","偏高":"綜合風險偏高","高風險":"綜合風險處於高檔"}
+    head=zphrase[zone]+"，"+_v2_trend(comp,dd,.01)
+    c=new("hist_risk","鏈上指標歷史風險",head,"左軸為綜合風險，右軸為 BTC 價格，價格每格按倍數增加",dd)
+    ar=c.axis(bottom=6.95,right=.88);bp=c.twin(ar)
+    p=price.loc["2015-01-01":dd]
+    c.line(bp,p,"#ffffff","價格",lw=1.0)
+    _v2_price_axis(c,bp,p)
+    c.end(bp,p,money(p.iloc[-1]),"#ffffff",True)
+    ar.set_zorder(bp.get_zorder()+1);ar.patch.set_visible(False)
+    r=comp.loc["2015-01-01":dd]
+    rc=[risk_color(q) for q in r.rolling(2,min_periods=1).mean()]
+    c.colored(ar,r,rc,.7)
+    ar.set_ylim(0,1);ar.set_yticks([0,.2,.4,.6,.8,1])
+    c.time(ar,"2015-01-01",dual=True)
+    c.legend([("綜合風險","#60a5fa"),("BTC 價格","#ffffff")])
+    c.end(ar,r,f"{r.iloc[-1]:.2f}",risk_color(r.iloc[-1]),True)
+    left,right=.105,.88
+    bars=[]
+    for i,(_,color) in enumerate(ZONES):
+        bar=Rectangle((left+(right-left)*i/10,1-7.88/H),(right-left)/10,.15/H,transform=c.f.transFigure,facecolor=color,edgecolor="none")
+        c.f.add_artist(bar);bars.append(bar)
+    marks=[c.text(left,8.14,"0  低風險",fontsize=16,color=MUTED),
+           c.text((left+right)/2,8.14,"0.5",fontsize=16,color=MUTED,ha="center"),
+           c.text(right,8.14,"1  高風險",fontsize=16,color=MUTED,ha="right")]
+    c.risk_bar=(bars,marks)
+
+    # 2 成本帶總覽：與舊流程共用繪圖
+    order[0]+=1;cards.append(cost_card(order[0],D,A,_v2_cost_headline(D,A)))
+
+    # 3 以後：成分卡
+    riskn={k:pd.Series(bundle["risk"][k],index=pd.to_datetime(bundle["dates"]),dtype=float).loc[:asof] for k in bundle["risk"]}
+    comp_risk={}
+    def comp_card(key,name,sub,sr,color,start,plot,short=None):
+        # 標題用綜合風險資料檔裡該成分正規化後的 0–1 風險值，和 7 天前的同一個值比較；門檻 ±0.01。
+        dd=min(sr.index[-1],asof)
+        s=sr.loc[:dd]
+        rk=riskn[key].loc[:dd].dropna()
+        if rk.empty or rk.index[-1]!=dd:raise RuntimeError(f"{key} 在資料日 {dd.date()} 沒有正規化風險值")
+        rv=float(rk.iloc[-1]);rv7=_v2_week(rk,dd)
+        chg=trend(rv,rv7,.01,"比上週高","比上週低","與上週持平")
+        short=short or name
+        sep=" "
+        head=f"{short}{sep}風險 {rv:.2f}，{chg}"
+        comp_risk[key]=dict(date=str(dd.date()),risk=rv,risk_7d_ago=rv7)
+        c=new(key,name,head,sub,dd)
+        plot(c,s,dd)
+        return c
+
+    def simple(color,label,fmt,hlines=(),logprice=True,yscale=None,yticks=None):
+        def plot(c,s,dd):
+            a=c.axis(right=.88);b=c.twin(a)
+            p=price.loc[start_of(s):dd]
+            c.line(b,p,"#ffffff","BTC 價格",lw=1.0)
+            _v2_price_axis(c,b,p)
+            a.set_zorder(b.get_zorder()+1);a.patch.set_visible(False)
+            ss=s.loc[start_of(s):dd]
+            c.line(a,ss,color,label,lw=.9,zorder=4)
+            for y in hlines:a.axhline(y,color="#e2e8f0",ls="--",lw=.8,alpha=.45)
+            if yscale:a.set_yscale(yscale)
+            if yticks:
+                a.yaxis.set_major_locator(tk.FixedLocator(yticks));a.yaxis.set_minor_locator(tk.NullLocator())
+                a.yaxis.set_major_formatter(tk.FuncFormatter(lambda val,_:f"{val:g}"))
+            elif yscale=="log":
+                a.yaxis.set_major_formatter(tk.FuncFormatter(lambda val,_:f"{val:g}"))
+                a.yaxis.set_minor_formatter(tk.NullFormatter())
+            c.time(a,str(start_of(s).date()),dual=True)
+            c.legend([(label,color),("BTC 價格","#ffffff")])
+            c.end(a,ss,fmt(ss.iloc[-1]),color,True)
+            c.end(b,p,money(p.iloc[-1]),"#ffffff",True)
+        return plot
+    def start_of(s):
+        return max(pd.Timestamp("2015-01-01"),s.index[0])
+
+    comp_card("puell","Puell Multiple","看礦工收入相對過去一年平均的高低，右軸為 BTC 價格，價格每格按倍數增加",
+              raw["puell"],"#f59e0b","",simple("#f59e0b","Puell Multiple",lambda v:f"{v:.2f}",hlines=(0.5,4)),short="Puell")
+    comp_card("mvrv","MVRV","看 BTC 市值相對全體持幣成本的高低，右軸為 BTC 價格，價格每格按倍數增加",
+              raw["mvrv"],"#60a5fa","",simple("#60a5fa","MVRV",lambda v:f"{v:.2f}",hlines=(1,2),yscale="log",yticks=[0.5,1,2,5,10]))
+
+    def plot_z(c,s,dd):
+        a=c.axis(right=.92);b=c.twin(a)
+        mc=_v2_series("bv-market-cap").loc["2015-01-01":dd];rcp=_v2_series("bv-realized-cap").loc["2015-01-01":dd]
+        c.line(a,mc,"#4a90e2","BTC 市值",lw=1)
+        c.line(a,rcp,"#f5a623","BTC 實現市值",lw=1)
+        a.set_yscale("log");a.yaxis.set_major_locator(tk.FixedLocator([1e6,1e8,1e10,1e12]))
+        a.yaxis.set_minor_locator(tk.NullLocator())
+        a.yaxis.set_major_formatter(tk.FuncFormatter(lambda val,_:{1e6:"$1M",1e8:"$100M",1e10:"$10B",1e12:"$1T"}.get(val,"")))
+        mz=s.loc["2015-01-01":dd]
+        c.line(b,mz,"#e57373","MVRV Z 分數",lw=.7,zorder=4)
+        b.set_ylim(-2,10);b.set_yticks([-2,0,2,4,6,8,10])
+        b.axhline(0,color="#e2e8f0",ls="--",lw=.8,alpha=.45)
+        c.time(a,"2015-01-01",dual=True)
+        c.legend([("BTC 市值","#4a90e2"),("BTC 實現市值","#f5a623"),("MVRV Z 分數","#e57373")])
+        c.end(b,mz,f"Z {mz.iloc[-1]:.2f}","#e57373",True)
+        c.end(a,mc,cap(mc.iloc[-1]),"#4a90e2")
+        c.end(a,rcp,cap(rcp.iloc[-1]),"#f5a623")
+    comp_card("mvrvz","MVRV Z 分數","看 BTC 市值偏離全體持幣成本的程度，左軸為市值與實現市值，每格按 100 倍增加",raw["mvrvz"],"#e57373","",plot_z)
+
+    def plot_fees(c,s,dd):
+        a=c.axis(right=.88);b=c.twin(a)
+        p=price.loc["2015-01-01":dd]
+        c.line(b,p,"#ffffff","BTC 價格",lw=1.0)
+        _v2_price_axis(c,b,p)
+        a.set_zorder(b.get_zorder()+1);a.patch.set_visible(False)
+        ss=s.loc["2015-01-01":dd]
+        c.line(a,ss,"#f472b6","交易手續費",lw=.6,zorder=4)
+        a.set_yscale("log")
+        a.yaxis.set_major_formatter(tk.FuncFormatter(lambda val,_:cap(val) if val>=1e6 else money(val)))
+        c.time(a,"2015-01-01",dual=True)
+        c.legend([("交易手續費","#f472b6"),("BTC 價格","#ffffff")])
+        c.end(a,ss,money(ss.iloc[-1]),"#f472b6",True)
+        c.end(b,p,money(p.iloc[-1]),"#ffffff",True)
+    comp_card("fees","交易手續費","看鏈上使用熱度，每日手續費越高代表鏈上越熱絡，右軸為 BTC 價格",raw["fees"],"#f472b6","",plot_fees)
+
+    def plot_terminal(c,s,dd):
+        a=c.axis()
+        p=price.loc["2015-01-01":dd];ss=s.loc["2015-01-01":dd]
+        c.line(a,p,"#ffffff","BTC 價格",lw=1.0)
+        c.line(a,ss,"#4ade80","Terminal Price",lw=1.0)
+        a.set_yscale("log")
+        a.yaxis.set_major_formatter(usd)
+        c.time(a,"2015-01-01")
+        c.legend([("BTC 價格","#ffffff"),("Terminal Price","#4ade80")])
+        c.end(a,p,money(p.iloc[-1]),"#ffffff",True)
+        c.end(a,ss,money(ss.iloc[-1]),"#4ade80")
+    tsr=raw["terminal"];ddt=min(tsr.index[-1],asof)
+    rk=riskn["terminal"].loc[:ddt].dropna()
+    if rk.empty or rk.index[-1]!=ddt:raise RuntimeError("terminal 在資料日沒有正規化風險值")
+    rv=float(rk.iloc[-1]);rv7=_v2_week(rk,ddt)
+    th=f"Terminal Price 風險 {rv:.2f}，"+trend(rv,rv7,.01,"比上週高","比上週低","與上週持平")
+    comp_risk["terminal"]=dict(date=str(ddt.date()),risk=rv,risk_7d_ago=rv7)
+    ct=new("terminal","Terminal Price",th,"看 BTC 價格相對 Terminal Price 的位置，越接近代表越接近歷史頂部區",ddt)
+    plot_terminal(ct,tsr.loc[:ddt],ddt)
+
+    comp_card("mctc","MCTC","看 BTC 市值相對歷來挖礦總收入的高低，右軸為 BTC 價格，價格每格按倍數增加",
+              raw["mctc"],"#facc15","",simple("#facc15","MCTC",lambda v:f"{v:.2f}",yscale="log"))
+    comp_card("mctc_minor","mCTC","看礦工持有的 BTC 市值相對歷來挖礦總收入的高低，右軸為 BTC 價格",
+              raw["mctc_minor"],"#2dd4bf","",simple("#2dd4bf","mCTC",lambda v:f"{v:.2f}",yscale="log"))
+
+    if [c.key for c in cards]!=V2_IDS:raise RuntimeError("卡片順序不符")
+    results=[c.finish(out) for c in cards]
+    info=dict(composite_checks=len(checks),composite_default_latest=float(comp.iloc[-1]),
+              composite_default_week_ago=_v2_week(comp,comp.index[-1]),composite_asof=str(asof.date()),
+              raw_checks={k:[v[0],v[1]] for k,v in rawchk.items()},component_risk=comp_risk,mctc_minor_included=True,
+              site_weights=site_w,sources={k:[v[1],v[2]] for k,v in _V2_CACHE.items()})
+    return results,info
+
+def _v2_build(out,D,A):
+    """畫出 9 張到 out，回傳 (卡片資料, 檢查資訊)。不碰 out 以外的檔，不發布。"""
+    _V2_CACHE.clear();_V2_NET["down"]=False
+    before=set(plt.get_fignums())
+    try:
+        # 與 onchain_six.charts() 的全域樣式互不影響。
+        with matplotlib.rc_context():
+            matplotlib.rcdefaults()
+            cards,info=_v2_render(out,D,A)
+    finally:
+        for n in set(plt.get_fignums())-before:plt.close(n)
+    astro=_v2_astro()
+    for c in cards:c["link_url"],c["link_anchor_planned"]=_v2_link(c["id"],astro)
+    print("v2 資料來源："+"，".join(f"{k} {last} {src}" for k,(_,src,last) in _V2_CACHE.items()),file=sys.stderr)
+    return cards,info
+
+def _v2_clean(out,keep):
+    """刪掉 out 裡不屬於這次的卡片檔（含舊 8 張與舊預覽檔）；其他檔名一律不碰。"""
+    for f in out.iterdir():
+        if f.is_file() and f.name not in keep and re.fullmatch(r"card_\d\d_[a-z][a-z0-9_]*\.png",f.name):f.unlink()
+
+def produce_cards_v2(D,A,imgdir):
+    """正式入口：產生 imgdir/cards/card_0N_<id>.png（1920x1440），回傳依順序排列的 9 筆資料，每筆有 path、link_url、link_anchor_planned。
+    先畫到暫存目錄，全部成功才替換；失敗時清掉卡片檔並丟出例外，不留下舊圖。"""
+    out=Path(imgdir)/"cards";out.mkdir(parents=True,exist_ok=True)
+    tmp=Path(tempfile.mkdtemp(prefix=".v2_",dir=out))
+    try:
+        cards,_=_v2_build(tmp,D,A)
+        for c in cards:
+            dst=out/Path(c["path"]).name;os.replace(c["path"],dst);c["path"]=str(dst)
+        _v2_clean(out,{Path(c["path"]).name for c in cards})
+        return cards
+    except Exception:
+        _v2_clean(out,set());raise
+    finally:
+        shutil.rmtree(tmp,ignore_errors=True)
+
+def _v2_preview(out):
+    """預覽用：自己抓資料，畫到 out 並另存縮圖。回傳 (卡片資料, 檢查資訊)。"""
+    from PIL import Image
+    import onchain_selfchart as S0
+    out.mkdir(parents=True,exist_ok=True)
+    D,meta=S0.load();A=S0.analyse(D,meta,S0.binance_cycle())
+    cards,info=_v2_build(out,D,A)
+    for c in cards:
+        c["image_url"]=c.pop("path")
+        q=Image.open(c["image_url"]).convert("RGB");q.thumbnail((1024,1024))
+        c["preview_url"]=c["image_url"][:-4]+"_preview.png";q.save(c["preview_url"])
+    keys=("id","order","title","headline","subtitle","data_date","image_url","preview_url","link_url","link_anchor_planned")
+    return [{k:c[k] for k in keys} for c in cards],info
+
+def _v2_mock(out,cards):
+    from PIL import Image,ImageDraw,ImageFont
+    fp=lambda size,bold=False:ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-"+("Bold" if bold else "Regular")+".ttc",size,index=3)
+    Wm=375;m=12;cw=Wm-2*m;ih=round(cw*3/4);fh=62;gap=12
+    head=44
+    Hm=head+len(cards)*(ih+fh+gap)+m
+    im=Image.new("RGB",(Wm,Hm),"#1b1d21");d=ImageDraw.Draw(im)
+    d.text((m,12),"BTC 鏈上週期",font=fp(17,True),fill=FG)
+    d.text((Wm-m,16),"左右滑動查看",font=fp(11),fill=MUTED,anchor="ra")
+    for i,c in enumerate(cards):
+        y=head+i*(ih+fh+gap)
+        d.rounded_rectangle((m,y,m+cw,y+ih+fh),radius=9,fill="#101318",outline="#30343c",width=1)
+        pic=Image.open(c["image_url"]).convert("RGB").resize((cw,ih),Image.Resampling.LANCZOS)
+        mask=Image.new("L",(cw,ih),0);md=ImageDraw.Draw(mask)
+        md.rounded_rectangle((0,0,cw-1,ih+10),radius=9,fill=255)
+        im.paste(pic,(m,y),mask)
+        d.text((m+10,y+ih+8),f"{i+1:02d}　{c['title']}",font=fp(13,True),fill=FG)
+        by=y+ih+32
+        if c["link_url"]:
+            half=(cw-20-8)//2
+            d.rounded_rectangle((m+10,by,m+10+half,by+24),radius=5,fill="#202632")
+            d.text((m+10+half/2,by+12),"看大圖",font=fp(11,True),fill="#E4C56A",anchor="mm")
+            x2=m+10+half+8
+            d.rounded_rectangle((x2,by,x2+half,by+24),radius=5,fill="#202632")
+            d.text((x2+half/2,by+12),"前往",font=fp(11,True),fill="#E4C56A",anchor="mm")
+        else:
+            d.rounded_rectangle((m+10,by,m+cw-10,by+24),radius=5,fill="#202632")
+            d.text((m+cw/2,by+12),"看大圖",font=fp(11,True),fill="#E4C56A",anchor="mm")
+    im.save(out/"carousel_mock.png")
+
+def _v2_flex(cards):
+    bubbles=[]
+    for i,c in enumerate(cards):
+        big=f"{{{{imgUrl(cards[{i}].image_url)}}}}"
+        foot=[dict(type="button",style="link",height="sm",color="#E4C56A",
+                   action=dict(type="uri",label="看大圖",uri=big))]
+        if c["link_url"]:
+            foot.append(dict(type="button",style="link",height="sm",color="#E4C56A",
+                             action=dict(type="uri",label="前往",uri=f"{{{{cards[{i}].link_url}}}}")))
+        bubbles.append(dict(type="bubble",size="giga",
+            styles=dict(hero=dict(backgroundColor=BG),body=dict(backgroundColor="#101318"),footer=dict(backgroundColor="#101318")),
+            hero=dict(type="image",url=f"{{{{imgUrl(cards[{i}].preview_url)}}}}",size="full",aspectRatio="4:3",aspectMode="fit",
+                      action=dict(type="uri",label="看大圖",uri=big)),
+            body=dict(type="box",layout="vertical",paddingAll="14px",contents=[
+                dict(type="text",text=f"{{{{cards[{i}].order}}}}　{{{{cards[{i}].title}}}}",weight="bold",size="lg",color=FG,wrap=True)]),
+            footer=dict(type="box",layout="horizontal" if c["link_url"] else "vertical",paddingAll="12px",contents=foot)))
+    return dict(type="flex",altText=f"BTC 鏈上週期，資料日 {{{{cards_data_date}}}}，共 {len(cards)} 張圖",
+                contents=dict(type="carousel",contents=bubbles))
+
+def main_v2(argv=None):
+    import argparse
+    ap=argparse.ArgumentParser(description="onchain cards")
+    ap.add_argument("--v2",action="store_true")
+    ap.add_argument("--out",default="/workspace/btc-sentiment/hl_whale_design/onchain_carousel_v2")
+    a=ap.parse_args(argv)
+    if not a.v2:
+        ap.print_help();return 0
+    out=Path(a.out).resolve()
+    if "/hl_whale_design/" not in str(out)+"/":raise SystemExit("v2 預覽只允許輸出到 hl_whale_design 底下")
+    cards,info=_v2_preview(out)
+    _v2_mock(out,cards)
+    (out/"flex_cards_v2.json").write_text(json.dumps(_v2_flex(cards),ensure_ascii=False,indent=2)+"\n")
+    (out/"cards_v2_example.json").write_text(json.dumps(cards,ensure_ascii=False,indent=2)+"\n")
+    (out/"verification_v2.json").write_text(json.dumps(dict(info=info,cards=cards),ensure_ascii=False,indent=2,default=str)+"\n")
+    print(json.dumps(dict(cards=[(c["order"],c["id"],c["headline"],c["data_date"],c["link_url"],c["link_anchor_planned"]) for c in cards],info=info),ensure_ascii=False,default=str))
+    return 0
+
+if __name__=="__main__":
+    sys.exit(main_v2())

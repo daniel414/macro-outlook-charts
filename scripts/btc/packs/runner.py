@@ -120,16 +120,31 @@ def prepare_btc(d, scratch):
     pk["checks_draft"] = {"summary": text_checks(pk["draft_summary"], btc=True), "forecast": text_checks(pk["draft_forecast"], btc=True)}
     return pk
 
+CARDS_DIR = os.path.join(ROOT, "onchain/charts/cards")
+
+def onchain_targets(cards=True):
+    """鏈上 dry-run 會改寫的檔：onchain/ 與 charts/ 頂層檔；cards=True 再加上 charts/cards/ 裡的卡片與中繼資料。"""
+    out = []
+    for d in (os.path.join(ROOT, "onchain"), os.path.join(ROOT, "onchain/charts")) + ((CARDS_DIR,) if cards else ()):
+        if os.path.isdir(d): out += [os.path.join(d, f) for f in os.listdir(d) if os.path.isfile(os.path.join(d, f))]
+    return out
+
+def restore_files(saved, cards=True):
+    """scratch 跑完還原 saved 的檔；cards=True 時，charts/cards/ 裡這次才產生的卡片與中繼資料一併移除，不和還原的舊卡混在一起。"""
+    for t, (b, mt) in saved.items():
+        open(t, "wb").write(b); os.utime(t, (mt, mt))
+    if cards and os.path.isdir(CARDS_DIR):
+        for f in os.listdir(CARDS_DIR):
+            p = os.path.join(CARDS_DIR, f)
+            if p not in saved and re.fullmatch(r"card_\d\d_[a-z][a-z0-9_]*\.png|cards\.json", f): os.remove(p)
+
 def prepare_onchain(d, scratch):
     pk = {"job": "onchain", "generated": dt.datetime.now().strftime("%m/%d %H:%M (UTC+8)"), "scratch": bool(scratch)}
     pk["checks_before"] = common_checks()
     before_txt = rd(os.path.join(ROOT, "onchain/onchain_text.txt"))
     # dry-run 不發布，但會改寫 onchain_text/state/alert/圖檔；scratch 模式先整批備份，跑完還原
     saved = {}
-    targets = [os.path.join(ROOT, "onchain", f) for f in os.listdir(os.path.join(ROOT, "onchain")) if os.path.isfile(os.path.join(ROOT, "onchain", f))]
-    targets += [os.path.join(ROOT, "out/onchain_alert_state.json")]
-    ch = os.path.join(ROOT, "onchain/charts")
-    if os.path.isdir(ch): targets += [os.path.join(ch, f) for f in os.listdir(ch)]
+    targets = onchain_targets() + [os.path.join(ROOT, "out/onchain_alert_state.json")]
     if scratch:
         for t in targets:
             if os.path.exists(t): saved[t] = (open(t, "rb").read(), os.stat(t).st_mtime)
@@ -141,9 +156,7 @@ def prepare_onchain(d, scratch):
         pk["draft_text"] = rd(os.path.join(ROOT, "onchain/onchain_text.txt")); pk["state"] = jl(os.path.join(ROOT, "onchain/onchain_state.json"))
         pk["alert_state"] = jl(os.path.join(ROOT, "out/onchain_alert_state.json"))
     finally:
-        if scratch:
-            for t, (b, mt) in saved.items():
-                open(t, "wb").write(b); os.utime(t, (mt, mt))
+        if scratch: restore_files(saved)
     pk["draft_rc"] = rc
     pk["draft_log"] = [l for l in se.splitlines() if l.strip()][-6:]
     pk["previous_text"] = before_txt
@@ -252,8 +265,31 @@ def removed_summary(run_id):
     if not run_id or st.get("run_id") != run_id: return ()
     return tuple(s for s in SUMMARY_SECS if s in (st.get("summary_removed") or []))
 
-def verify_onchain(t):
+ONCHAIN_CARDS = ("hist_risk", "cost", "puell", "mvrv", "mvrvz", "fees", "terminal", "mctc", "mctc_minor")
+CARD_LINK = re.compile(r"https://4dan\.app/zh-tw/btc/#[A-Za-z0-9_-]+")
+
+def verify_cards(cards):
+    """9 張卡、順序與 id 固定；link_url 是 null 或網站 BTC 頁的錨點，link_url 與 link_anchor_planned 兩個欄位都要有。"""
+    if not isinstance(cards, list) or not all(isinstance(c, dict) for c in cards): return ["卡片中繼資料格式不對"]
+    if len(cards) != len(ONCHAIN_CARDS): return [f"卡片應為 {len(ONCHAIN_CARDS)} 張，實際 {len(cards)} 張"]
     probs = []
+    for i, (c, want) in enumerate(zip(cards, ONCHAIN_CARDS), 1):
+        if c.get("order") != i or c.get("id") != want: probs.append(f"第 {i} 張卡應為 {want}，實際 order={c.get('order')} id={c.get('id')}")
+        miss = [k for k in ("link_url", "link_anchor_planned") if k not in c]
+        if miss: probs.append(f"卡片 {want} 缺欄位 " + "、".join(miss))
+        u = c.get("link_url")
+        if u is not None and not (isinstance(u, str) and CARD_LINK.fullmatch(u)): probs.append(f"卡片 {want} 的 link_url 不合規則：{u}")
+    return probs
+
+def cards_meta(run_id):
+    """update_onchain.py 寫的卡片中繼資料，只認 run_id 相同（同一次執行）的。回傳 (卡片清單, 問題清單)。"""
+    j = jl(os.path.join(CARDS_DIR, "cards.json"))
+    if not isinstance(j, dict) or not run_id or j.get("run_id") != run_id: return None, ["卡片中繼資料不是本次執行寫的"]
+    return j.get("cards") or [], []
+
+def verify_onchain(t, cards=None):
+    """cards：本次卡片的中繼資料；None 表示不檢查卡片。"""
+    probs = [] if cards is None else verify_cards(cards)
     if not t.strip(): probs.append("鏈上文字是空的")
     for b in ("現價來源", "台北時間", "已移除"):
         if b in t: probs.append(f"出現禁用字 {b}")
@@ -301,17 +337,16 @@ def publish(job, d, scratch, text):
     saved = {}
     if scratch:
         targets = [os.path.join(ROOT, "state/short_model/short_model_state.json"), os.path.join(ROOT, "out/onchain_alert_state.json")]
-        targets += [os.path.join(ROOT, "onchain", f) for f in os.listdir(os.path.join(ROOT, "onchain")) if os.path.isfile(os.path.join(ROOT, "onchain", f))]
-        ch = os.path.join(ROOT, "onchain/charts")
-        if os.path.isdir(ch): targets += [os.path.join(ch, f) for f in os.listdir(ch)]
+        targets += onchain_targets(cards=job == "onchain")
         for t in targets:
             if os.path.exists(t): saved[t] = (open(t, "rb").read(), os.stat(t).st_mtime)
     try:
         run_id = uuid.uuid4().hex
         rc, so, se = sh(cmd, timeout=1200, env={"BTC_PUBLISH_RUN_ID": run_id})
+        # scratch 會在 finally 還原卡片檔，中繼資料要在還原前讀
+        cards, card_probs = cards_meta(run_id) if job == "onchain" else (None, [])
     finally:
-        for t, (b, mt) in saved.items():
-            open(t, "wb").write(b); os.utime(t, (mt, mt))
+        if scratch: restore_files(saved, cards=job == "onchain")
     print((so[-1500:] if so else "")); print("\n".join(l for l in se.splitlines() if not l.startswith("PRICE_SOURCE"))[-1200:], file=sys.stderr)
     print(f"PUBLISH {job} rc={rc} {'(dry-run)' if scratch else ''}")
     if rc != 0: return rc
@@ -322,7 +357,7 @@ def publish(job, d, scratch, text):
         probs += verify_btc(rd(os.path.join(ROOT, "out/publish/summary_send.txt")), rd(os.path.join(ROOT, "out/publish/forecast_send.txt")), removed_sections(run_id), gone_s)
         if bl and bl not in rd(os.path.join(ROOT, "out/publish/summary_send.txt")): probs.append("盤整突破行沒有出現在發布摘要")
     elif job == "onchain":
-        probs = verify_onchain(so)
+        probs = card_probs + verify_onchain(so, cards)
         if not scratch:
             rc2, so2, se2 = sh([PY_, "onchain/sync_site_data.py"], timeout=300)
             if rc2 != 0: probs.append("sync_site_data 失敗")

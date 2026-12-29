@@ -15,14 +15,18 @@ import onchain_six  # updates S0.SERIES
 
 STEMS = sorted(set(S0.SERIES.values()) | {"bv-hodl-waves",
     # 卡片與總經句另外用到的檔（onchain_cards.py、onchain_six._macro_line）
-    "bv-lth-realized-loss-24h", "bv-top-balanced", "md-dxy", "md-dgs10", "md-dgs2"})
+    "bv-lth-realized-loss-24h", "bv-top-balanced", "md-dxy", "md-dgs10", "md-dgs2",
+    # v2 九張卡片讀的檔（onchain_cards._v2_render）；備援只有這份 site_data 可讀，少一個卡片就做不出來
+    "bv-onchain-composite-risk", "bv-puell", "bv-mvrv", "bv-mvrv-z", "cm-fee-usd", "bv-top-terminal",
+    "bv-market-cap", "bv-thermo-cap", "bv-mctc", "btc-daily", "bv-realized-cap"})
 DEST = HERE / "site_data"
 LOCAL = Path(os.environ.get("ONCHAIN_DATA_DIR") or S0.SITE_LOCAL)
 UA = {"User-Agent": "4dan-fallback-onchain-sync/1.0"}
 
 
 def last_time(obj):
-    return S0._last_time(obj) or ""
+    # 複合資料（bv-onchain-composite-risk）沒有 points／t，日期在 asOf
+    return S0._last_time(obj) or str(obj.get("asOf") or "")
 
 
 def try_local(stem):
