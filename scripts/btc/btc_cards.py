@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""/btc 橫式卡片：短期持有者成本（card_sth）、現貨和合約誰在買（card_flow）。
+"""/btc 橫式卡片：大戶淨部位（card_whale）、短期持有者成本（card_sth）、現貨和合約誰在買（card_flow）。
 
-  btc_cards.py --stamp 20261229_1420 [--out-dir out/publish] [--skip-venue binance]
+  btc_cards.py --stamp 20261229_1420 [--out-dir out/publish] [--skip-venue binance] [--whale-stdin < hl-whale-btc-net.json]
 
 算法與版型照 2026-12-29 定稿的預覽（preview/cards.py、three_panel.py、hl_whale_chart.py），不要在這裡重新設計。
 由 publish_btc.py／fallback_btc.py 以腳本執行；不 import publish_btc、short_model、midlong_model，也不上傳。
 每次執行都抓最新公開資料；任一來源失敗只算該來源缺漏，卡片照樣產出並寫「暫無資料」，原因只寫 stderr。
+大戶卡例外：資料由呼叫端抓好從 stdin 傳入（與文字段同一份），沒有傳入或檢查不過就不產這張卡，另外兩張照舊。
 stdout 最後一行：CARDS_JSON [{"id","title","subtitle","image"(本機路徑),"order"}, ...]。
 
 驗收用開關（預設關閉）：BTC_CARDS_BLOCK_BINANCE=1 模擬 Binance 被擋；BTC_CARDS_SPOT_FAIL=1 模擬現貨來源失敗。
@@ -19,8 +20,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
-from matplotlib.ticker import FuncFormatter, MaxNLocator
+from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator
+
+import hl_whale_data
 
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data" / "positioning2.db"
@@ -32,6 +36,7 @@ GATE_DAYS = 175          # 超過 180 天 API 會失敗
 FETCH_BUDGET = 75        # 每個來源最多花幾秒
 QUANTO = 0.0001
 VENUES = ("binance", "gate", "bitget", "deribit")   # 未平倉量來源的優先順序
+SUB_WHALE = "大戶 BTC 淨部位，綠色是淨多，紅色是淨空，白線是 BTC 價格"
 SUB_STH = "BTC 價格和短期持有者成本，也就是近期買家的平均成本，以及上下區間"
 SUB_FLOW = "近 30 天 BTC 現貨和合約的每日買賣差，以及未平倉量；色帶是過去 90 天的正常範圍"
 
@@ -51,6 +56,7 @@ COST = "#f0b429"
 SPOT = "#f0a35e"
 PERP = "#6d8ef0"
 OI = "#c084fc"
+GREEN, RED = "#34C77B", "#FF6B61"   # 淨多、淨空
 
 FIG = (12.8, 7.2)  # 16:9
 
@@ -364,7 +370,7 @@ def dot_legend(fig, items, y=0.805):
     handles = []
     for color, label in items:
         marker = "s" if label == "回到正常範圍" else "o"
-        hollow = label in ("離開正常範圍", "回到正常範圍")
+        hollow = label in ("離開正常範圍", "回到正常範圍", "初估")
         handles.append(Line2D([0], [0], linestyle="none", marker=marker, markersize=7,
                               markerfacecolor="none" if hollow else color,
                               markeredgecolor=color, markeredgewidth=1.2, label=label))
@@ -390,6 +396,51 @@ def empty(ax, title="暫無資料", reason=None):
     if reason:
         ax.text(0.5, 0.42, reason, transform=ax.transAxes, ha="center", va="center",
                 fontsize=15, color=MUTED)
+
+def whale_conclusion(points):
+    if not points:
+        return "大戶淨部位暫無資料"
+    last = points[-1]
+    net = last["value"]
+    est = last["estimated"]
+    side = "" if abs(net) < 300 else ("多" if net > 0 else "空")
+    prefix = "初估" if est else ""
+    if not side:
+        head = f"大戶{prefix}多空大致相當"
+    elif abs(net) < 1000:
+        head = f"大戶{prefix}略偏{side}"
+    elif abs(net) >= 5000:
+        head = f"大戶{prefix}大幅偏{side}"
+    else:
+        head = f"大戶{prefix}仍偏{side}"
+    by = {p["day"]: p for p in points}
+    prev = None
+    for gap in (7, 8, 6, 9, 5):
+        p = by.get(last["day"] - timedelta(days=gap))
+        if p and p["value"] is not None:
+            prev = p
+            prev_gap = gap
+            break
+    if not prev:
+        return head
+    when = "上週" if prev_gap == 7 else "先前"
+    pnet = prev["value"]
+    pside = "" if abs(pnet) < 300 else ("多" if pnet > 0 else "空")
+    if abs(net - pnet) < 100 or ((not side and not pside)):
+        return f"{head}，和{when}差不多"
+    if side != pside:
+        was = f"偏{pside}" if pside else "多空大致相當"
+        return f"{head}，{when}還是{was}"
+    delta = abs(net) - abs(pnet)
+    ratio = abs(delta) / abs(pnet)
+    if ratio < 0.05:
+        return f"{head}，和{when}差不多"
+    noun = "空單" if side == "空" else "多單"
+    if delta < 0:
+        change = "少一些" if ratio < 0.20 else "少了不少" if ratio < 0.40 else "少了很多"
+        return f"{head}，但{noun}比{when}{change}"
+    change = "多一些" if ratio < 0.20 else "多了不少" if ratio < 0.40 else "多了很多"
+    return f"{head}，{noun}比{when}{change}"
 
 def sth_conclusion(cost):
     if not cost:
@@ -435,6 +486,81 @@ def flow_conclusion(spot_cum, perp_cum, spot_ok, perp_ok, spot_lim=None, perp_li
     if s < 0 and p < 0:
         return "現貨和合約近 30 天都偏向賣"
     return "現貨和合約近 30 天買賣大致相當"
+
+def whale_paths(x, y, est):
+    """淨部位線拆成連續線段，回傳 [(點清單, 顏色, 是否初估)]。
+    相鄰兩日都有值才連線，缺漏日一定斷開；任一端是初估就算初估。同色同類的相鄰線段併成一條，虛線才看得出來。"""
+    out = []
+    for i in range(1, len(x)):
+        if not (np.isfinite(y[i-1]) and np.isfinite(y[i])):
+            continue
+        key = (GREEN if y[i-1] + y[i] >= 0 else RED, bool(est[i-1] or est[i]))
+        if out and out[-1][1:] == key and out[-1][0][-1] == (x[i-1], y[i-1]):
+            out[-1][0].append((x[i], y[i]))
+        else:
+            out.append(([(x[i-1], y[i-1]), (x[i], y[i])], *key))
+    return out
+
+def draw_whale(points):
+    """points 來自 hl_whale_data.load_whale，最新一日一定有值。初估用虛線與空心點，文字寫「初估」。"""
+    fig = new_fig()
+    title = whale_conclusion(points)
+    titles(fig, title, SUB_WHALE)
+    items = [(GREEN, "淨多"), (RED, "淨空"), (WHITE, "BTC 價格")]
+    if any(p["estimated"] and p["value"] is not None for p in points):
+        items.append((TEXT, "初估"))
+    dot_legend(fig, items)
+    ax = fig.add_axes([0.07, 0.11, 0.78, 0.64])
+    style(ax)
+    first, last = points[0]["day"], points[-1]
+    days = (last["day"] - first).days
+    by = {p["day"]: p for p in points}
+    rows = [by.get(first + timedelta(days=i)) for i in range(days + 1)]
+    x = np.array([dnum(first + timedelta(days=i)) for i in range(days + 1)])
+    y = np.array([np.nan if not p or p["value"] is None else p["value"] for p in rows], dtype=float)
+    price = np.array([np.nan if not p or p["price"] is None else p["price"] for p in rows], dtype=float)
+    est = [bool(p and p["estimated"]) for p in rows]
+    pad = max(0.6, days * 0.02)
+    ax.set_xlim(x[0] - pad, x[-1] + pad)
+    ax.fill_between(x, 0, y, where=y >= 0, interpolate=True, facecolor=GREEN, alpha=0.38, lw=0, zorder=2)
+    ax.fill_between(x, 0, y, where=y <= 0, interpolate=True, facecolor=RED, alpha=0.38, lw=0, zorder=2)
+    for pts, color, dashed in whale_paths(x, y, est):
+        ax.add_collection(LineCollection([pts], colors=[color], linewidths=LW, linestyles="--" if dashed else "-", zorder=3))
+    ok = np.isfinite(y)
+    for i in np.flatnonzero(ok):
+        alone = not (i > 0 and ok[i-1]) and not (i < days and ok[i+1])   # 前後都缺漏的單日連不成線，用點表示
+        if alone or (est[i] and i == days):
+            color = GREEN if y[i] >= 0 else RED
+            ax.scatter([x[i]], [y[i]], s=16, facecolors=BG if est[i] else color, edgecolors=color, linewidths=1.0, zorder=6)
+    lo, hi = min(0, float(y[ok].min())), max(0, float(y[ok].max()))
+    pad = (hi - lo) * 0.12 or 1
+    ax.set_ylim(lo - pad, hi + pad)
+    ax.axhline(0, color="#d5dbe6", lw=LW, ls="--", zorder=1)
+    ax.yaxis.set_major_locator(MaxNLocator(6))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    if days == 0:
+        ax.set_xticks([x[0]])
+    else:
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=7, tz=UTC))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y/%m" if days > 180 else "%m/%d", tz=UTC))
+    vals = price[np.isfinite(price)]
+    if len(vals):
+        rax = ax.twinx()
+        for s in rax.spines.values():
+            s.set_visible(False)
+        rax.plot(x, price, color=WHITE, lw=LW, zorder=5)
+        pad = (vals.max() - vals.min()) * 0.12 or 1000
+        lo, hi = vals.min() - pad, vals.max() + pad
+        rax.set_ylim(lo, hi)
+        # 線尾標籤蓋在右軸刻度的位置，會重疊的刻度不畫
+        b, t = ax.get_ylim()
+        at = (y[-1] - b) / (t - b)
+        rax.yaxis.set_major_locator(FixedLocator([v for v in MaxNLocator(5).tick_values(lo, hi) if lo <= v <= hi and abs((v - lo) / (hi - lo) - at) > 0.055]))
+        rax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v/1000:,.0f}K"))
+        rax.tick_params(axis="y", labelsize=13, colors=WHITE, length=0, pad=5)
+    v = last["value"]
+    end_label(ax, x[-1], y[-1], ("初估 " if last["estimated"] else "") + f"{v:+,.0f} BTC", GREEN if v > 0 else RED if v < 0 else TEXT)
+    return fig, title
 
 def draw_sth(cost):
     fig = new_fig()
@@ -694,8 +820,8 @@ def load_all(now, skip=()):
     oi = attempt("未平倉量", lambda: load_oi_long(DB, now, blocked))
     return cost, spot, perp, oi, price
 
-def build(stamp, out_dir, now=None, skip=()):
-    """產生兩張卡，回傳描述清單。單張畫圖出錯就改畫該張的「暫無資料」版；連那樣都失敗才略過該張。"""
+def build(stamp, out_dir, now=None, skip=(), whale=None):
+    """產生大戶卡（whale 有可用資料時）與另外兩張卡，回傳描述清單；order 依實際有的卡從 1 起算。單張畫圖出錯就改畫該張的「暫無資料」版；連那樣都失敗才略過該張。"""
     now = now or datetime.now(UTC)
     cost, spot, perp, oi, price = load_all(now, skip)
     specs = (
@@ -703,7 +829,18 @@ def build(stamp, out_dir, now=None, skip=()):
         ("card_flow", SUB_FLOW, lambda: draw_flow(spot, perp, oi, price, now), lambda: draw_flow(None, None, None, {}, now)),
     )
     cards = []
-    for order, (cid, subtitle, draw, blank) in enumerate(specs, 1):
+    if whale is not None:   # 大戶卡沒有「暫無資料」版：資料或繪圖失敗就不放
+        path = Path(out_dir) / f"btc_card_whale_{stamp}.png"
+        try:
+            points, reason = hl_whale_data.load_whale(whale, now)
+            if reason: raise ValueError(reason)
+            fig, title = draw_whale(points)
+            save(fig, path)
+            cards.append({"id": "card_whale", "title": title, "subtitle": SUB_WHALE, "image": str(path), "order": 1})
+        except Exception as e:
+            plt.close("all")
+            print(f"PARTIAL 大戶卡沒有產生：{type(e).__name__}: {e}", file=sys.stderr)
+    for order, (cid, subtitle, draw, blank) in enumerate(specs, len(cards) + 1):
         path = Path(out_dir) / f"btc_{cid}_{stamp}.png"
         for fn in (draw, blank):
             try:
@@ -723,8 +860,10 @@ def main():
     ap.add_argument("--stamp", required=True)
     ap.add_argument("--out-dir", default=str(ROOT / "out" / "publish"))
     ap.add_argument("--skip-venue", action="append", default=[], choices=VENUES, help="未平倉量不使用這個交易所（備援的 Binance 歷史不足 90 天）")
+    ap.add_argument("--whale-stdin", action="store_true", help="從 stdin 讀大戶淨部位 JSON，多產一張 card_whale")
     a = ap.parse_args()
-    print("CARDS_JSON " + json.dumps(build(a.stamp, os.path.abspath(a.out_dir), skip=a.skip_venue), ensure_ascii=False))
+    whale = attempt("大戶資料", lambda: json.load(sys.stdin), {}) if a.whale_stdin else None
+    print("CARDS_JSON " + json.dumps(build(a.stamp, os.path.abspath(a.out_dir), skip=a.skip_venue, whale=whale), ensure_ascii=False))
 
 if __name__ == "__main__":
     main()

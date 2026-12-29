@@ -7,6 +7,8 @@ Coin Metrics 新鮮度與缺口、publish_btc.py --dry-run 的段落檢查（dry
 import argparse, json, os, re, shutil, sqlite3, subprocess, sys, time, datetime as dt
 ROOT = "/workspace/btc-sentiment"
 PY_ = os.path.join(ROOT, ".venv/bin/python")
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from hl_whale_section import mask_hl_whale_section   # 只用標準函式庫，不連網
 
 def ro(p):
     return sqlite3.connect(f"file:{p}?mode=ro", uri=True)
@@ -119,7 +121,7 @@ def main():
             fs = [s for s in ("短線", "中期", "長期") if f"【{s}】" in fc]
             allt = summ + fc
             dr = {"rc": r.returncode, "summary_sections": ss, "forecast_sections": fs,
-                  "removed_sections_present": any(x in allt for x in ("OKX", "CryptoQuant", "Hyperliquid", "已移除")),
+                  "removed_sections_present": any(x in mask_hl_whale_section(summ) + fc for x in ("OKX", "CryptoQuant", "Hyperliquid", "已移除")),
                   "price_source_text_present": "現價來源" in allt,
                   "short_fallback": "SHORT_FALLBACK" in r.stderr,
                   "timezone_text": bool(re.search(r"UTC|GMT|Asia/|[台臺][北灣]時間|香港時間|美東時間|世界協調時間|時區", allt))}

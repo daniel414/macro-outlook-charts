@@ -227,12 +227,14 @@ def main():
     # BTC 走勢預測 (fengge_section.py --forecast); 【交易模型】 moves out of the data message。標題時間與 bot 相同，寫 MM/DD HH:MM
     fc = no_tz(P.sync_forecast_header(P.build_forecast(text), text))
     if fc: text = P.strip_model(text)
+    whale, whale_sec = P.load_whale_data()   # 失敗只寫 PARTIAL，不擋發布
+    text = P.add_whale_section(text, whale_sec)
     big, pre = build_images(png, stamp)
     log("built", big, os.path.getsize(big), pre, os.path.getsize(pre), "ai_carry", ai_ok, sorted(ai))
     with open(os.path.join(OUT, "summary_text.txt"), "w") as fh: fh.write(text)
     print(text)
     # 橫式卡片：失敗時 cards 是 []，其他欄位照常發布。bootstrap 的 Binance 只有約 33 天，算不出 90 天正常範圍，未平倉量改用 Gate（179 天）
-    cards = P.make_cards(stamp, OUT, ("--skip-venue", "binance"))
+    cards = P.make_cards(stamp, OUT, ("--skip-venue", "binance"), whale)
     if a.mode == "dry-run":
         P.write_cards_dry(cards, OUT)
         with open(os.path.join(OUT, "repo_summary_text.txt"), "w") as fh: fh.write(cur.get("summary_text", ""))

@@ -15,6 +15,8 @@ ROOT = "/workspace/btc-sentiment"
 PY_ = os.path.join(ROOT, ".venv/bin/python")
 MR = "/home/box/shared/morning-report/btc.md"
 os.environ["TZ"] = "Asia/Taipei"; time.tzset()
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from hl_whale_section import mask_hl_whale_section   # 只用標準函式庫，不連網
 
 def sh(cmd, timeout=900, cwd=ROOT, env=None):
     e = dict(os.environ); e.update(env or {})
@@ -64,9 +66,10 @@ def tz_hits(t):
     """文字裡的時區標示（含「時區」二字），去重後列出。"""
     return sorted({m.group(0).strip() for m in re.finditer(TZ_LABEL + "|時區", t, re.I)})
 
-def text_checks(t, btc=False):
-    """btc=True（/btc 與晨報 BTC 段）：另外列出時區標示，(UTC+8) 也照一般括號註記列出。onchain 用預設值，結果不變。"""
-    res = {"banned_hits": [b for b in BANNED if b in t]}
+def text_checks(t, btc=False, kind=""):
+    """kind="summary"（/btc 摘要）：【Hyperliquid 大戶 BTC 淨部位】段的「Hyperliquid 大戶」不算禁用字，其他 Hyperliquid 照算。
+    btc=True（/btc 與晨報 BTC 段）：另外列出時區標示，(UTC+8) 也照一般括號註記列出。onchain 用預設值，結果不變。"""
+    res = {"banned_hits": [b for b in BANNED if b in mask_hl_whale_section(t, kind)]}
     if btc: res["timezone_hits"] = tz_hits(t)
     body = "\n".join(l for l in t.splitlines() if "UTC+8" not in l or True)
     nums = re.findall(r"\d[\d,]*(?:\.\d+)?", t)
@@ -108,7 +111,7 @@ def prepare_btc(d, scratch):
     pk["draft_summary"] = rd(os.path.join(pub_dir, "summary_send.txt"))
     pk["draft_forecast"] = rd(os.path.join(pub_dir, "forecast_send.txt"))
     open(os.path.join(d, "draft_summary.txt"), "w").write(pk["draft_summary"])
-    pk["draft_log"] = [l for l in se.splitlines() if l.startswith(("LEVELS", "MIDLONG", "SHORT", "WARN", "PRICE_SOURCE"))][:8]
+    pk["draft_log"] = [l for l in se.splitlines() if l.startswith(("LEVELS", "MIDLONG", "SHORT", "WARN", "PARTIAL", "PRICE_SOURCE"))][:8]
     m = re.search(r"LEVELS (\{.*\})", se); pk["levels"] = json.loads(m.group(1)) if m else None
     if scratch:
         # dry-run 會更新 short_model 正式狀態的 updated_at；scratch 模式跑完立即還原
@@ -117,7 +120,7 @@ def prepare_btc(d, scratch):
     sm = jl(os.path.join(ROOT, "short_model.json"))
     pk["short_model_state"] = jl(os.path.join(st or os.path.join(ROOT, "state/short_model"), "short_model_state.json"))
     pk["onchain_state"] = jl(os.path.join(ROOT, "onchain/onchain_state.json"))
-    pk["checks_draft"] = {"summary": text_checks(pk["draft_summary"], btc=True), "forecast": text_checks(pk["draft_forecast"], btc=True)}
+    pk["checks_draft"] = {"summary": text_checks(pk["draft_summary"], btc=True, kind="summary"), "forecast": text_checks(pk["draft_forecast"], btc=True)}
     return pk
 
 CARDS_DIR = os.path.join(ROOT, "onchain/charts/cards")
@@ -185,7 +188,7 @@ def prepare_btc2(d, scratch):
     pk["btc_forecast_draft"] = rd(os.path.join(ROOT, "out/publish/forecast_send.txt"))
     drafts = {"report_slim": pk["report_slim.txt"], "report_btc": pk["report_btc.txt"], "midlong": pk["midlong_forecast"],
               "summary": pk["btc_summary_draft"], "forecast": pk["btc_forecast_draft"]}
-    pk["checks_draft"] = {k: text_checks(v, btc=True) for k, v in drafts.items() if v}
+    pk["checks_draft"] = {k: text_checks(v, btc=True, kind=k) for k, v in drafts.items() if v}
     pk["previous_btc_md"] = rd(MR)
     pk["onchain_state"] = jl(os.path.join(ROOT, "onchain/onchain_state.json"))
     return pk
@@ -231,7 +234,7 @@ def verify_btc(text_summary, text_fc, gone=(), gone_summary=()):
         here = f"【{sec}】" in text_fc
         if not here and sec not in gone: probs.append(f"預測缺【{sec}】")
         if here and sec in gone: probs.append(f"【{sec}】模型這次失敗，預測卻仍有這段")
-    allt = text_summary + text_fc
+    allt = mask_hl_whale_section(text_summary) + text_fc   # 只放行合格的大戶段，其他 Hyperliquid 照算錯
     for b in ("OKX", "CryptoQuant", "Hyperliquid", "已移除", "現價來源", "台北時間"):
         if b in allt: probs.append(f"出現禁用字 {b}")
     bad = sorted(set(BAD_VALUE.findall(allt)))

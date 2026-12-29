@@ -10,6 +10,7 @@ import argparse, base64, glob, json, math, os, re, subprocess, sys, time
 from datetime import datetime
 import requests
 from PIL import Image
+import hl_whale_data, hl_whale_section
 HERE = os.path.dirname(os.path.abspath(__file__))
 GHR = "daniel414/macro-outlook-media"  # default media (Daniel 2026-10-29); charts is scripts-only
 # Override order: GHR_OVERRIDE env > line_push.py literal > default media
@@ -71,13 +72,13 @@ def prune_one(pre, ext=".jpg", keep=KEEP, protect=()):
             d = requests.delete(API + f["path"], headers=H(), json={"message": "prune " + f["name"], "sha": f["sha"], "branch": "main"}, timeout=60)
             print("prune", f["name"], d.status_code, file=sys.stderr)
 # ---------- 橫式卡片（btc_cards.py，以腳本執行） ----------
-CARD_IDS = ("card_sth", "card_flow")
+CARD_IDS = ("card_whale", "card_sth", "card_flow")
 CARD_KEEP = 30   # 每種卡片在 media repo 保留的份數（btc/ 目錄列表一次最多 1000 個檔，不跟舊圖一樣留 120 份）
-def make_cards(stamp, out_dir, extra=()):
-    """產生卡片 PNG，回傳 [{id,title,subtitle,image(本機路徑),order}]。任何失敗回 []，不擋發布（Worker 退回舊圖）。"""
+def make_cards(stamp, out_dir, extra=(), whale=None):
+    """whale：load_whale_data() 的資料；None 就不產大戶卡。產生卡片 PNG，回傳 [{id,title,subtitle,image(本機路徑),order}]。任何失敗回 []，不擋發布（Worker 退回舊圖）。"""
     try:
-        r = subprocess.run([sys.executable, os.path.join(HERE, "btc_cards.py"), "--stamp", stamp, "--out-dir", out_dir, *extra],
-                           cwd=HERE, capture_output=True, text=True, timeout=300)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "btc_cards.py"), "--stamp", stamp, "--out-dir", out_dir, *extra, *(["--whale-stdin"] if whale else [])],
+                           cwd=HERE, capture_output=True, text=True, timeout=300, input=json.dumps(whale) if whale else "")
         if r.stderr: print(r.stderr.rstrip(), file=sys.stderr)
         line = next((ln for ln in r.stdout.splitlines() if ln.startswith("CARDS_JSON ")), "")
         if r.returncode != 0 or not line: raise RuntimeError(f"btc_cards exit {r.returncode}")
@@ -88,7 +89,7 @@ def make_cards(stamp, out_dir, extra=()):
 def write_cards_dry(cards, out_dir):
     """dry-run 的本機描述檔；image 是相對專案根目錄的本機路徑，不上傳。"""
     with open(os.path.join(out_dir, "cards_dry.json"), "w", encoding="utf-8") as fh:
-        json.dump([dict(c, image=os.path.relpath(c["image"], HERE)) for c in cards], fh, ensure_ascii=False, indent=1)
+        json.dump([dict(c, image=os.path.relpath(c["image"], HERE), link_url=CARD_LINKS[c["id"]]) for c in cards], fh, ensure_ascii=False, indent=1)
 def upload_cards(cards, stamp, note=""):
     """上傳到 btc/，回傳 image 換成 pinned raw URL 的清單；單張上傳失敗就略過該張，不擋發布。"""
     out = []
@@ -100,30 +101,33 @@ def upload_cards(cards, stamp, note=""):
         except Exception as e: print("WARN card upload failed:", c.get("id"), type(e).__name__, e, file=sys.stderr)
     return out
 
-CARD_NAMES = {"card_sth": "短期持有者成本", "card_flow": "現貨和合約誰在買"}
-CARD_KEYS = {"card_sth": "sth", "card_flow": "flow"}
+CARD_NAMES = {"card_whale": "Hyperliquid 大戶", "card_sth": "短期持有者成本", "card_flow": "現貨和合約誰在買"}
+CARD_KEYS = {"card_whale": "whale", "card_sth": "sth", "card_flow": "flow"}
+# 點卡片開的網站圖。None 要寫成 JSON null，不能省略欄位，否則 Worker 會套用預設連結（網站沒有現貨與合約買賣圖，#flow 是交易所淨流入，不能用）
+CARD_LINKS = {"card_whale": "https://4dan.app/zh-tw/btc/#hl-whale-btc-net", "card_sth": "https://4dan.app/zh-tw/btc/#sth-cb", "card_flow": None}
 def attach_cards(d, cards):
     """寫入 cards，並附上 Worker 讀的 carousel。
-    cards 每項：id、order、title（卡片名稱）、headline（圖上結論）、subtitle、image、image_url。
-    不足兩張就不寫，讓 Worker 退回舊持倉圖。"""
+    cards 每項：id、order、title（卡片名稱）、headline（圖上結論）、subtitle、image、image_url、link_url。
+    大戶卡可以沒有（資料失敗），order 依實際有的卡從 1 起算；另外兩張缺一張就都不寫，讓 Worker 退回舊持倉圖。"""
     ids = [c.get("id") for c in cards]
-    if ids != list(CARD_IDS):
+    if ids not in (list(CARD_IDS), list(CARD_IDS[1:])):
         if cards:
             print("WARN cards incomplete, omitted:", ids, file=sys.stderr)
         return
     out = []
-    for c in cards:
+    for order, c in enumerate(cards, 1):
         url = c["image"]
         out.append({
-            "id": c["id"], "order": c["order"],
+            "id": c["id"], "order": order,
             "title": CARD_NAMES[c["id"]],
             "headline": c["title"],
             "subtitle": c["subtitle"],
             "image": url, "image_url": url,
+            "link_url": CARD_LINKS[c["id"]],
         })
     d["cards"] = out
     d["carousel"] = {"cards": [
-        {"key": CARD_KEYS[c["id"]], "title": CARD_NAMES[c["id"]], "image_url": c["image_url"]}
+        {"key": CARD_KEYS[c["id"]], "title": CARD_NAMES[c["id"]], "image_url": c["image_url"], "link_url": c["link_url"]}
         for c in out
     ]}
 
@@ -1045,6 +1049,19 @@ def strip_hl(text):
     t = re.sub(r"｜HL \$[^｜\n]*", "", text)
     t = re.sub(r"\n・每 1h：HL [^\n]*", "", t)
     return re.sub(r"\n[^\n]*(?:Hyperliquid|HL\*\*)[^\n]*", "", t)
+def load_whale_data():
+    """大戶淨部位（網站公開 JSON）抓一次，卡片與文字段共用。回傳 (資料, 文字段)；失敗寫 PARTIAL 並回 (None, "")，其他照常發布。"""
+    data, sec, reason = hl_whale_data.load()
+    if reason: print("PARTIAL 大戶資料失敗，這次不發大戶卡與大戶段：" + reason, file=sys.stderr)
+    return data, sec
+def drop_whale_section(text):
+    """拿掉外部稿（通常以上一次草稿為底）裡的大戶段。要在 strip_hl 之前做，否則會留下孤兒分隔線；新的一段由 add_whale_section 放回。"""
+    return _drop_section(text, re.escape(hl_whale_section.TITLE)) if hl_whale_section.TITLE in text else text
+def add_whale_section(text, sec):
+    """把大戶段放在【大戶】之後、【未平倉量】之前；sec 是空的或找不到位置就原文不變。"""
+    try: return hl_whale_section.insert_hl_whale_section(text, sec)
+    except ValueError as e:
+        print("PARTIAL 大戶段沒有插入：", e, file=sys.stderr); return text
 NOTE_POS = "（看金額：大戶多單減空單部位差）"
 NOTE_ACC = "（看人數：大戶多空帳戶數差）"
 NOTE_BN = "（大戶持倉看金額：保證金前 20%）"
@@ -1144,7 +1161,7 @@ def main():
         a.image = max(glob.glob(os.path.join(HERE, "out/positioning/btc_positioning_overview_*.png")), key=os.path.getmtime)
     mt = re.search(r"(\d{8})_(\d{4,6})", os.path.basename(a.image))
     when = datetime.strptime(mt.group(1) + mt.group(2)[:4], "%Y%m%d%H%M") if mt else datetime.now()
-    if a.text: text = strip_tz(_drop_section(open(a.text).read().strip(), "【Ahr999】"))[:4900]   # 外部稿若仍帶這段（2026-12-29 起不發）或時區，拿掉
+    if a.text: text = strip_tz(drop_whale_section(_drop_section(open(a.text).read().strip(), "【Ahr999】")))[:4900]   # 外部稿若仍帶這段（2026-12-29 起不發）或時區，拿掉；大戶段等下重新產生
     elif j: text = summary(j, when)
     else: sys.exit("need --text or --json (or run without args)")
     text = strip_price_source(apply_chainlink(text, j.get("btc") if j else None))
@@ -1170,6 +1187,8 @@ def main():
     if fc:
         fc = strip_price_source(sync_forecast_header(fc, text))
     if fc: text = strip_model(text)
+    whale, whale_sec = load_whale_data()
+    text = add_whale_section(text, whale_sec)   # 要在 strip_hl 之後
     # 最後一層防護：dry-run 與正式發布同一條路。因此變空而移除的段落也記進內部狀態
     had, had_fc = summary_titles(text), [s for s in ("短線", "中期", "長期") if f"【{s}】" in (fc or "")]
     text, fc = strip_tz(clean_public(text)), strip_tz(clean_public(fc))
@@ -1210,14 +1229,14 @@ def main():
     print("FORECAST_FILE", FORECAST_FILE, len(fc), "parts", [len(x) for x in fparts], "merged_into_summary", merged, file=sys.stderr)
     print("SEND_FILES", SUMMARY_SEND, LEAD_SEND, FORECAST_FILE, file=sys.stderr)
     pub = os.path.join(HERE, "out/publish")
-    cards = make_cards(stamp, pub)
+    cards = make_cards(stamp, pub, whale=whale)
     if a.dry_run: write_cards_dry(cards, pub); return
     n1 = "btc/" + os.path.basename(big); n2 = "btc/" + os.path.basename(pre)
     u1 = pinned(gh_put(n1, open(big, "rb").read(), "btc chart " + stamp), n1)
     u2 = pinned(gh_put(n2, open(pre, "rb").read(), "btc preview " + stamp), n2)
     d = {"date": when.strftime("%Y-%m-%d %H:%M"), "summary_text": merge_summary(fc, text), "forecast_text": fc, "forecast_parts": fparts, "forecast_merged": merged, "change_text": change_text(), "lead_text": lead, "image_url": u1, "preview_url": u2, "price_source": PRICE.get("source", "")}
     cards = upload_cards(cards, stamp)
-    attach_cards(d, cards)   # 兩張都上傳成功才寫 cards／carousel，否則 Worker 退回 image_url
+    attach_cards(d, cards)   # sth、flow 都上傳成功才寫 cards／carousel，否則 Worker 退回 image_url
     publish_kol(when, stamp)
     gh_put("btc/latest.json", json.dumps(d, ensure_ascii=False, indent=1).encode(), "btc latest " + stamp)
     print("PUBLISHED", u1, u2, "GHR", GHR, file=sys.stderr)
