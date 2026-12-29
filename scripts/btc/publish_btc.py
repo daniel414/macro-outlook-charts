@@ -24,7 +24,12 @@ def H():
     return {"Authorization": "Bearer " + t, "Accept": "application/vnd.github+json"}
 API = f"https://api.github.com/repos/{GHR}/contents/"
 def gh_put(path, data, msg):
-    g = requests.get(API + path, headers=H(), timeout=60)
+    g = None
+    for i in range(6):
+        g = requests.get(API + path, headers=H(), timeout=60)
+        if g.status_code in (200, 404): break
+        if g.status_code not in (403, 429, 500, 502, 503): break
+        time.sleep(8 * (i + 1))
     body = {"message": msg, "content": base64.b64encode(data).decode(), "branch": "main"}
     if g.status_code == 200: body["sha"] = g.json()["sha"]
     elif g.status_code != 404: raise Exception(f"gh get {g.status_code}")
@@ -50,18 +55,80 @@ def pinned(sha, path):
         time.sleep(3)
     print("WARN pinned: could not verify " + path + ", using raw URL anyway", file=sys.stderr)
     return raw
-def prune():
+def prune(cards=()):
     for pre in ("btc_positioning_", "btc_kol_"): prune_one(pre)
-def prune_one(pre):
+    prune_cards(cards)
+def prune_one(pre, ext=".jpg", keep=KEEP, protect=()):
+    """每個前綴只留最近 keep 份；protect（檔名）是 latest.json 正在引用的圖，一律不刪。"""
+    tail = r"(_preview)?" + re.escape(ext) + "$"
     r = requests.get(API + "btc", headers=H(), timeout=60)
     if r.status_code != 200: return
-    imgs = sorted([f for f in r.json() if f["name"].startswith(pre) and f["name"].endswith(".jpg")], key=lambda f: f["name"])
-    stamps = sorted({re.sub(r"(_preview)?\.jpg$", "", f["name"]) for f in imgs})
-    old = set(stamps[:-KEEP]) if len(stamps) > KEEP else set()
+    imgs = sorted([f for f in r.json() if f["name"].startswith(pre) and f["name"].endswith(ext)], key=lambda f: f["name"])
+    stamps = sorted({re.sub(tail, "", f["name"]) for f in imgs})
+    old = set(stamps[:-keep]) if len(stamps) > keep else set()
     for f in imgs:
-        if re.sub(r"(_preview)?\.jpg$", "", f["name"]) in old:
+        if re.sub(tail, "", f["name"]) in old and f["name"] not in protect:
             d = requests.delete(API + f["path"], headers=H(), json={"message": "prune " + f["name"], "sha": f["sha"], "branch": "main"}, timeout=60)
             print("prune", f["name"], d.status_code, file=sys.stderr)
+# ---------- 橫式卡片（btc_cards.py，以腳本執行） ----------
+CARD_IDS = ("card_sth", "card_flow")
+CARD_KEEP = 30   # 每種卡片在 media repo 保留的份數（btc/ 目錄列表一次最多 1000 個檔，不跟舊圖一樣留 120 份）
+def make_cards(stamp, out_dir, extra=()):
+    """產生卡片 PNG，回傳 [{id,title,subtitle,image(本機路徑),order}]。任何失敗回 []，不擋發布（Worker 退回舊圖）。"""
+    try:
+        r = subprocess.run([sys.executable, os.path.join(HERE, "btc_cards.py"), "--stamp", stamp, "--out-dir", out_dir, *extra],
+                           cwd=HERE, capture_output=True, text=True, timeout=300)
+        if r.stderr: print(r.stderr.rstrip(), file=sys.stderr)
+        line = next((ln for ln in r.stdout.splitlines() if ln.startswith("CARDS_JSON ")), "")
+        if r.returncode != 0 or not line: raise RuntimeError(f"btc_cards exit {r.returncode}")
+        return [c for c in json.loads(line[11:]) if c["id"] in CARD_IDS and os.path.getsize(c["image"]) > 0]
+    except Exception as e:
+        print("WARN cards skipped:", type(e).__name__, e, file=sys.stderr); return []
+def write_cards_dry(cards, out_dir):
+    """dry-run 的本機描述檔；image 是相對專案根目錄的本機路徑，不上傳。"""
+    with open(os.path.join(out_dir, "cards_dry.json"), "w", encoding="utf-8") as fh:
+        json.dump([dict(c, image=os.path.relpath(c["image"], HERE)) for c in cards], fh, ensure_ascii=False, indent=1)
+def upload_cards(cards, stamp, note=""):
+    """上傳到 btc/，回傳 image 換成 pinned raw URL 的清單；單張上傳失敗就略過該張，不擋發布。"""
+    out = []
+    for c in cards:
+        try:
+            path = "btc/" + os.path.basename(c["image"])
+            with open(c["image"], "rb") as fh: data = fh.read()
+            out.append(dict(c, image=pinned(gh_put(path, data, f"btc {c['id']} {stamp}{note}"), path)))
+        except Exception as e: print("WARN card upload failed:", c.get("id"), type(e).__name__, e, file=sys.stderr)
+    return out
+
+CARD_NAMES = {"card_sth": "短期持有者成本", "card_flow": "現貨和合約誰在買"}
+CARD_KEYS = {"card_sth": "sth", "card_flow": "flow"}
+def attach_cards(d, cards):
+    """寫入 cards，並附上 Worker 讀的 carousel。
+    cards 每項：id、order、title（卡片名稱）、headline（圖上結論）、subtitle、image、image_url。
+    不足兩張就不寫，讓 Worker 退回舊持倉圖。"""
+    ids = [c.get("id") for c in cards]
+    if ids != list(CARD_IDS):
+        if cards:
+            print("WARN cards incomplete, omitted:", ids, file=sys.stderr)
+        return
+    out = []
+    for c in cards:
+        url = c["image"]
+        out.append({
+            "id": c["id"], "order": c["order"],
+            "title": CARD_NAMES[c["id"]],
+            "headline": c["title"],
+            "subtitle": c["subtitle"],
+            "image": url, "image_url": url,
+        })
+    d["cards"] = out
+    d["carousel"] = {"cards": [
+        {"key": CARD_KEYS[c["id"]], "title": CARD_NAMES[c["id"]], "image_url": c["image_url"]}
+        for c in out
+    ]}
+
+def prune_cards(cards=()):
+    protect = {c["image"].rsplit("/", 1)[-1] for c in cards}
+    for cid in CARD_IDS: prune_one(f"btc_{cid}_", ".png", CARD_KEEP, protect)
 def ok_num(v, positive=False):
     """有效數值轉 float；None、NaN、±inf、無法轉換（positive 時連同 <= 0）回 None。資金費率與多空差值的 0、負數有效。"""
     try: x = float(v)
@@ -381,9 +448,9 @@ def summary_gaps(j):
     if not j: return list(WHALE_EMPTY)   # 沒有這次的數據（只給 --text／--image），無從判斷
     no_okx = summary_opts().get("omit_okx")
     has = lambda keys, pos: any(ok_num(j.get(k), pos) is not None for n, k in keys if not (no_okx and n == "OKX"))
-    return (list(WHALE_EMPTY) + ([] if has(OI_KEYS, True) else ["未平倉量"]) + ([] if has(FUND_KEYS, False) else ["資金費率"])
-            + ([] if ok_num(j.get("ahr999"), True) is not None else ["Ahr999"]))
-def summary_titles(text): return [s for s in ("大戶", "未平倉量", "資金費率", "Ahr999") if f"【{s}】" in (text or "")]
+    return (list(WHALE_EMPTY) + ([] if has(OI_KEYS, True) else ["未平倉量"]) + ([] if has(FUND_KEYS, False) else ["資金費率"]))
+SUMMARY_SECS = ("大戶", "未平倉量", "資金費率")
+def summary_titles(text): return [s for s in SUMMARY_SECS if f"【{s}】" in (text or "")]
 def summary(j, when):
     g = j.get
     px = f"BTC {g('btc'):,.0f}" if ok_num(g("btc"), True) else ""
@@ -417,10 +484,6 @@ def summary(j, when):
         bl, bs = ok_num(g("bitfinex_多_btc"), True), ok_num(g("bitfinex_空_btc"), True)
         bf = ([pct(g("多空差值_bitfinex_pct"), 2)] if ok_num(g("多空差值_bitfinex_pct")) is not None else []) + ([f"多 {bl:,.0f}／空 {bs:,.0f} BTC"] if bl and bs else [])
         if bf: L += sec("【Bitfinex 槓桿】", "・" + "｜".join(bf))
-    ah = ok_num(g('ahr999'), True)
-    if ah is not None:
-        zone = "｜抄底區（<0.45）" if ah < 0.45 else "｜定投區（0.45–1.2）" if ah <= 1.2 else "｜高於定投線（>1.2）"
-        L += sec("【Ahr999】", f"・{f1(ah,2,False)}{zone}")
     if not summary_opts().get("omit_binance_block"):
         bn = [f"{n} {pct(g(k))}" for n, k in (("全部", "binance_多空差值_全部"), ("大戶持倉", "binance_多空差值_大戶持倉")) if ok_num(g(k)) is not None]
         rows = (["・" + "｜".join(bn)] if bn else []) + ([f"・巨鯨vs散戶 {f1(g('binance_巨鯨散戶差'),2)}"] if ok_num(g("binance_巨鯨散戶差")) is not None else [])
@@ -1039,7 +1102,7 @@ def main():
         a.image = max(glob.glob(os.path.join(HERE, "out/positioning/btc_positioning_overview_*.png")), key=os.path.getmtime)
     mt = re.search(r"(\d{8})_(\d{4,6})", os.path.basename(a.image))
     when = datetime.strptime(mt.group(1) + mt.group(2)[:4], "%Y%m%d%H%M") if mt else datetime.now()
-    if a.text: text = open(a.text).read().strip()[:4900]
+    if a.text: text = _drop_section(open(a.text).read().strip(), "【Ahr999】")[:4900]   # 外部稿若仍帶這段（2026-12-29 起不發），拿掉
     elif j: text = summary(j, when)
     else: sys.exit("need --text or --json (or run without args)")
     text = strip_price_source(apply_chainlink(text, j.get("btc") if j else None))
@@ -1069,7 +1132,7 @@ def main():
     had, had_fc = summary_titles(text), [s for s in ("短線", "中期", "長期") if f"【{s}】" in (fc or "")]
     text, fc = clean_public(text), clean_public(fc)
     now_t = summary_titles(text)
-    FORECAST_STATUS["summary_removed"] = [s for s in ("大戶", "未平倉量", "資金費率", "Ahr999") if s not in now_t and (s in had or s in summary_gaps(j))]
+    FORECAST_STATUS["summary_removed"] = [s for s in SUMMARY_SECS if s not in now_t and (s in had or s in summary_gaps(j))]
     cut = [s for s in had_fc if f"【{s}】" not in fc]
     if "短線" in cut: FORECAST_STATUS["short"] = "missing"; _short_fail("輸出只有無效值，已移除")
     if {"中期", "長期"} & set(cut):   # 內部狀態把中長期當一個單位：缺一段就兩段都不發
@@ -1104,14 +1167,18 @@ def main():
     report_short_status(stamp, a.dry_run)
     print("FORECAST_FILE", FORECAST_FILE, len(fc), "parts", [len(x) for x in fparts], "merged_into_summary", merged, file=sys.stderr)
     print("SEND_FILES", SUMMARY_SEND, LEAD_SEND, FORECAST_FILE, file=sys.stderr)
-    if a.dry_run: return
+    pub = os.path.join(HERE, "out/publish")
+    cards = make_cards(stamp, pub)
+    if a.dry_run: write_cards_dry(cards, pub); return
     n1 = "btc/" + os.path.basename(big); n2 = "btc/" + os.path.basename(pre)
     u1 = pinned(gh_put(n1, open(big, "rb").read(), "btc chart " + stamp), n1)
     u2 = pinned(gh_put(n2, open(pre, "rb").read(), "btc preview " + stamp), n2)
     d = {"date": when.strftime("%Y-%m-%d %H:%M"), "summary_text": merge_summary(fc, text), "forecast_text": fc, "forecast_parts": fparts, "forecast_merged": merged, "change_text": change_text(), "lead_text": lead, "image_url": u1, "preview_url": u2, "price_source": PRICE.get("source", "")}
+    cards = upload_cards(cards, stamp)
+    attach_cards(d, cards)   # 兩張都上傳成功才寫 cards／carousel，否則 Worker 退回 image_url
     publish_kol(when, stamp)
     gh_put("btc/latest.json", json.dumps(d, ensure_ascii=False, indent=1).encode(), "btc latest " + stamp)
     print("PUBLISHED", u1, u2, "GHR", GHR, file=sys.stderr)
-    try: prune()
+    try: prune(cards)
     except Exception as e: print("prune fail", e, file=sys.stderr)
 if __name__ == "__main__": main()

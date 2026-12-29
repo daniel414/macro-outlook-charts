@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""BTC positioning overview (2×1 mobile-readable): leverage stack | Ahr999. Whale-vs-retail and Bitfinex panels removed 2026-11-17.
+"""BTC positioning overview (mobile-readable): leverage stack only. Whale-vs-retail and Bitfinex panels removed 2026-11-17, Ahr999 panel 2026-12-29.
+Kept as the Worker fallback image; the horizontal cards are drawn by btc_cards.py.
 Leverage stack (CoinGlass order): OKX perp OHLC → aggregate OI candles → futures CVD (OKX+Bitget raw taker)
 / spot CVD (BN+OKX) → OI-weighted funding. No Binance fapi. Prints POSGRID_JSON + png path.
 """
@@ -320,8 +321,9 @@ def draw_leverage_stack_cell(ax):
     ss = ax.get_subplotspec()
     fig = ax.figure
     ax.remove()
-    inner = GridSpecFromSubplotSpec(4, 1, subplot_spec=ss, hspace=0.16, height_ratios=[1.4, 1.15, 1.35, 1.0])
-    axes = [fig.add_subplot(inner[i]) for i in range(4)]
+    # 資金費率只留在文字，不畫圖（2026-12-29）。舊持倉圖只留價格、未平倉量、CVD，作為 Worker 退回用。
+    inner = GridSpecFromSubplotSpec(3, 1, subplot_spec=ss, hspace=0.16, height_ratios=[1.4, 1.15, 1.35])
+    axes = [fig.add_subplot(inner[i]) for i in range(3)]
     for a in axes:
         a.set_facecolor(TH["bg"])
         for sp in a.spines.values():
@@ -402,7 +404,7 @@ def draw_leverage_stack_cell(ax):
         lo = min(c["l"] for c in oi_candles); hi = max(c["h"] for c in oi_candles)
         pad = (hi - lo) * 0.10 or 1e8
         a1.set_ylim(lo - pad, hi + pad)
-        _in_tag(a1, oi_candles[-1]["c"], f"OI ${oi_candles[-1]['c']/1e9:.2f}B", "#4c82fb", 9)   # y 用資料單位（USD）；原本除以 1e9，標籤會掉到下方 Ahr999 圖例上
+        _in_tag(a1, oi_candles[-1]["c"], f"OI ${oi_candles[-1]['c']/1e9:.2f}B", "#4c82fb", 9)   # y 用資料單位（USD）；原本除以 1e9，標籤會掉到圖外
         a1.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v/1e9:.1f}B"))
         a1.tick_params(labelbottom=False)
         return True
@@ -436,12 +438,12 @@ def draw_leverage_stack_cell(ax):
         return True
 
     drawn = {}
-    for a, key, name, fn in zip(axes, ("price", "oi", "cvd", "funding"), ("價格", "未平倉量", "CVD ", "加權資金費率"), (price_panel, oi_panel, cvd_panel, fund_panel)):
+    for a, key, name, fn in zip(axes, ("price", "oi", "cvd"), ("價格", "未平倉量", "CVD "), (price_panel, oi_panel, cvd_panel)):
         drawn[key] = bool(src(f"panel {key}", lambda: fn(a), False))
         if not drawn[key]:
             L.warn(f"panel {key}", "沒有有效資料"); no_data(a, name + "暫無資料")
     LEV_META["panels"] = drawn
-    axes[0].set_title("槓桿力道 · 價→OI→CVD→費率（10D·原始 taker）", fontsize=13, fontweight="bold", color=TH["title"], loc="left", pad=6)
+    axes[0].set_title("槓桿力道 · 價→OI→CVD（10D·原始 taker）", fontsize=13, fontweight="bold", color=TH["title"], loc="left", pad=6)
     # 日期刻度放在最下面那個有資料的格
     low = next((a for a, ok in reversed(list(zip(axes, drawn.values()))) if ok), None)
     if low is not None:
@@ -450,10 +452,10 @@ def draw_leverage_stack_cell(ax):
         low.tick_params(labelbottom=True)
     def _ft(ts):
         return datetime.fromtimestamp(ts, TZ).strftime("%m/%d %H:%M") if ts else "—"
-    axes[3].text(0, -0.32,
+    axes[-1].text(0, -0.32,
             (f"CVD {_ft(fut_meta.get('start_ts'))}→{_ft(fut_meta.get('end_ts'))} · " if drawn["cvd"] else "") +
             (f"OI合計 {_ft(oi_meta.get('start_ts'))}→{_ft(oi_meta.get('end_ts'))} · " if drawn["oi"] else "") + "原始taker·非fapi",
-            transform=axes[3].transAxes, fontsize=8, color=TH["muted"], va="top")
+            transform=axes[-1].transAxes, fontsize=8, color=TH["muted"], va="top")
     return axes
 
 
@@ -489,18 +491,14 @@ def main():
     plt.rcParams.update({"font.family": ["Noto Sans CJK TC", "DejaVu Sans"], "font.size": 10.5,
                          "text.color": TH["text"], "xtick.color": TH["muted"], "ytick.color": TH["muted"]})
     fs = a.font_scale
-    # 2×1 — 槓桿堆疊 / Ahr999（巨鯨 vs 散戶、Bitfinex 面板已關）
-    fig = plt.figure(figsize=(16 / fs, 36 / fs), dpi=a.dpi * fs, facecolor=TH["bg"])
-    gs = fig.add_gridspec(2, 1, left=0.07, right=0.93, top=0.88, bottom=0.06, hspace=0.30,
-                          height_ratios=[1.55, 1.0])
-    axs = [fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[1, 0])]
-    for ax in axs:
-        style(ax)
+    # 只有槓桿堆疊一格（巨鯨 vs 散戶、Bitfinex、Ahr999 面板已關）；格子的實際大小與原本 16×36 版面相同
+    fig = plt.figure(figsize=(16 / fs, 21.5 / fs), dpi=a.dpi * fs, facecolor=TH["bg"])
+    gs = fig.add_gridspec(1, 1, left=0.07, right=0.93, top=0.82, bottom=0.095)
+    ax = fig.add_subplot(gs[0, 0]); style(ax)
     last = lambda s: (float(s.iloc[-1]), datetime.fromtimestamp(int(s.index[-1]), TZ).strftime("%m/%d %H:%M")) if s is not None and not s.empty else (None, None)
     pctl = lambda s: float((s < s.iloc[-1]).mean() * 100)
 
     # 0 槓桿力道堆疊（多所合計）
-    ax = axs[0]
     o, g = (None if NO_OKX else S("okx", "oi_usd")), S("gate", "oi_usd")
     vo, vg = (None if NO_OKX else fresh("未平倉_okx_usd", o, tf_max(a.tf), True)), fresh("未平倉_gate_usd", g, tf_max(a.tf), True)
     cur.update({"未平倉_gate_usd": vg} if NO_OKX else {"未平倉_okx_usd": vo, "未平倉_gate_usd": vg})
@@ -511,53 +509,21 @@ def main():
         import traceback; traceback.print_exc()
         LEV_META.update(drawn=False, error=f"{type(e).__name__}: {e}")
         # 原本的 ax 可能已移除、內層座標軸可能畫到一半：全部拿掉，在同一位置重建一格
-        for x in [x for x in fig.axes if x is not axs[1]]: x.remove()
-        axs[0] = ax = fig.add_subplot(spec); no_data(ax, "槓桿力道暫無資料")
+        for x in list(fig.axes): x.remove()
+        ax = fig.add_subplot(spec); no_data(ax, "槓桿力道暫無資料")
 
     # 巨鯨 vs 散戶、Bitfinex 面板已拿掉（不再繪製、不再讀 Bitfinex 序列）
 
-    # 1 Ahr999
-    ax = axs[1]
+    # Ahr999 不再畫圖（2026-12-29），數值仍寫進 JSON 供內部使用
     try:
         ah = ahr999_series()
         if a.ahr_days > 0:
             ah = ah.iloc[-a.ahr_days:]
         if ah.empty: raise ValueError("no valid ahr999 rows")
-        x = mdates.date2num(ah.index.to_pydatetime())
-        ax.set_yscale("log")
-        ax.axhspan(1e-3, 0.45, color="#3a1a26", alpha=0.55, lw=0, zorder=1)
-        ax.axhspan(0.45, 1.2, color="#131825", alpha=0.9, lw=0, zorder=1)
-        ax.plot(x, ah.ahr, color=TH["c"], lw=1.0, zorder=4)
-        ax.annotate(f"{float(ah.ahr.iloc[-1]):.2f}", xy=(x[-1], float(ah.ahr.iloc[-1])), xytext=(6,0), textcoords="offset points", fontsize=12, fontweight="bold", color=TH["c"], va="center", bbox=dict(boxstyle="round,pad=0.2", fc="#1a1d24", ec=TH["c"], lw=0.7, alpha=0.9), clip_on=False, zorder=15)
-        ax.fill_between(x, ah.ahr, 1e-3, color=TH["c"], alpha=0.10, lw=0, zorder=2)
-        for lv, col in ((0.45, TH["red"]), (1.2, TH["green"])):
-            ax.axhline(lv, color=col, lw=1.1, zorder=3)
-        ax.set_ylim(0.1, 1000); ax.set_xlim(x[0], x[-1] + 20)
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _=None: f"{v:g}"))
-        axp = ax.twinx(); [sp.set_visible(False) for sp in axp.spines.values()]
-        axp.set_yscale("log")
-        axp.plot(x, ah.gm, color=TH["white"], lw=0.8, alpha=0.85, zorder=5)
-        axp.plot(x, ah.price, color=TH["price"], lw=1.1, alpha=0.9, zorder=6)
-        axp.set_ylim(0.01, 1e6)
-        axp.yaxis.set_major_formatter(FuncFormatter(lambda v, _=None: f"${v/1000:g}K" if v >= 1000 else f"${v:g}"))
-        axp.tick_params(axis="y", labelsize=9, colors=TH["muted"])
-        ax.xaxis.set_major_locator(mdates.YearLocator(2)); ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
-        n_hi, n_mid, n_lo = int((ah.ahr > 1.2).sum()), int(((ah.ahr >= 0.45) & (ah.ahr <= 1.2)).sum()), int((ah.ahr < 0.45).sum())
-        cur["ahr999_days_gt_1_2"], cur["ahr999_days_045_12"], cur["ahr999_days_lt_045"] = n_hi, n_mid, n_lo
-        for j, (lab, n) in enumerate(((f"Ahr999 > 1.2", n_hi), ("Ahr999 0.45 – 1.2", n_mid), ("Ahr999 < 0.45", n_lo))):
-            ax.text(0.01 + j * 0.2, -0.10, lab, transform=ax.transAxes, fontsize=9, color=TH["muted"], va="top")
-            ax.text(0.01 + j * 0.2, -0.155, f"{n:,} 天", transform=ax.transAxes, fontsize=12, fontweight="bold", color=TH["white"], va="top")
-        va = float(ah.ahr.iloc[-1]); cur["ahr999"] = round(va, 3); cur["ahr999_date"] = str(ah.index[-1].date())
-        zone = "抄底區（<0.45）" if va < 0.45 else ("定投區（0.45–1.2）" if va <= 1.2 else "高於定投線（>1.2）")
-        head(ax, "Ahr999 指數（日線，全歷史）", f"{va:.2f} · {zone} · {ah.index[-1]:%m/%d}",
-             "看法：<0.45抄底；0.45–1.2定投；>1.2偏貴（長線）", "")
-        ax.text(0, -0.22, "計算：Ahr999 公式 · 對數座標", transform=ax.transAxes, fontsize=8.5, color=TH["muted"], va="top")
-        _cglegend(ax, [("200日成本", TH["white"]), ("BTC 價格", TH["price"]), ("Ahr999", TH["c"]), ("抄底線 0.45", TH["red"]), ("定投線 1.2", TH["green"])], fs=9.5)
+        cur.update({"ahr999_days_gt_1_2": int((ah.ahr > 1.2).sum()), "ahr999_days_045_12": int(((ah.ahr >= 0.45) & (ah.ahr <= 1.2)).sum()),
+                    "ahr999_days_lt_045": int((ah.ahr < 0.45).sum()), "ahr999": round(float(ah.ahr.iloc[-1]), 3), "ahr999_date": str(ah.index[-1].date())})
     except Exception as e:
         fails.append(f"ahr999: {e!r}"); print(f"AHR999_MISSING {type(e).__name__}: {e}", file=sys.stderr)
-        for k in [k for k in cur if k.startswith("ahr999")]: del cur[k]
-        for x in [x for x in fig.axes if x is not ax and x.bbox.bounds == ax.bbox.bounds]: x.remove()   # 畫到一半的右側價格軸
-        no_data(ax, "Ahr999 暫無資料"); head(ax, "Ahr999 指數（日線）", "", "", "")
 
     # still fetch funding into JSON for compat (not drawn as own cell — in stack)
     try:
@@ -583,10 +549,10 @@ def main():
         fails.append(f"ls delta json: {e!r}")
 
     nowt = datetime.now(TZ)
-    # 標題區完全在 gridspec top=0.88 之上，與單元 head() 分離
-    fig.text(0.07, 0.978, "BTC 持倉數據", fontsize=24, fontweight="bold", color=TH["title"], va="top")
-    fig.text(0.93, 0.978, f"{nowt:%Y/%m/%d %H:%M} (UTC+8)", fontsize=14, color=TH["muted"], ha="right", va="top")
-    fig.text(0.07, 0.935, f"{a.tf} · {a.bars} 根（{a.bars*step/86400:g} 天）· {f'BTC {btc/1000:.1f}K · ' if btc else ''}上＝槓桿四層（價→OI→CVD→費率）· 下＝Ahr999 · 非 fapi",
+    # 標題區完全在 gridspec top=0.82 之上，與單元 head() 分離
+    fig.text(0.07, 0.963, "BTC 持倉數據", fontsize=24, fontweight="bold", color=TH["title"], va="top")
+    fig.text(0.93, 0.963, f"{nowt:%Y/%m/%d %H:%M} (UTC+8)", fontsize=14, color=TH["muted"], ha="right", va="top")
+    fig.text(0.07, 0.891, f"{a.tf} · {a.bars} 根（{a.bars*step/86400:g} 天）· {f'BTC {btc/1000:.1f}K · ' if btc else ''}槓桿三層（價→OI→CVD）· 非 fapi",
              fontsize=12, color=TH["muted"], va="top")
 
     out = a.out or str(OUT_DIR / "positioning" / f"btc_positioning_overview_{nowt:%Y%m%d_%H%M%S}.png")

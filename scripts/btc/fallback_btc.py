@@ -138,9 +138,6 @@ def summary(j, when, ai):
                  "・定義：Binance 保證金前 20%；Gate/Bitget 未公開。")
         L += sec("【未平倉量】", "・" + "｜".join(([f"Binance {busd(g('binance_未平倉_usd'))}"] if g("binance_未平倉_usd") is not None else []) + [f"Gate {busd(g('未平倉_gate_usd'))}"]))
         if g("資金費率_gate_pct") is not None: L += sec("【資金費率】", f"・Gate 每 8h {pct(g('資金費率_gate_pct'),4)}")
-        ah = g("ahr999")
-        zone = "" if ah is None else ("｜抄底區（<0.45）" if ah < 0.45 else "｜定投區（0.45–1.2）" if ah <= 1.2 else "｜高於定投線（>1.2）")
-        L += sec("【Ahr999】", f"・{f1(ah,2,False)}{zone}")
         return P.add_notes(P.strip_hl(P.add_rvw(P.EMOJI.sub("", "\n".join(L))[:4900])))
     blk = ["【散戶 vs 大戶】", ai.get("散戶", "散戶"),
            f"・全體帳戶：OKX {pct(g('多空差值_全部_okx'))}｜Gate {pct(g('多空差值_全部_gate'))}", "",
@@ -152,9 +149,6 @@ def summary(j, when, ai):
     L += sec("【未平倉量】", "・" + "｜".join([f"OKX {busd(g('未平倉_okx_usd'))}", f"Gate {busd(g('未平倉_gate_usd'))}"]))
     L += sec("【資金費率】", f"・每 8h：OKX {pct(g('資金費率_okx_8h_pct'),4)}｜Gate {pct(g('資金費率_gate_pct'),4)}")
     L += sec("【Bitfinex 槓桿】", f"・{pct(g('多空差值_bitfinex_pct'),2)}｜多 {g('bitfinex_多_btc') or 0:,.0f}／空 {g('bitfinex_空_btc') or 0:,.0f} BTC")
-    ah = g("ahr999")
-    zone = "" if ah is None else ("｜抄底區（<0.45）" if ah < 0.45 else "｜定投區（0.45–1.2）" if ah <= 1.2 else "｜高於定投線（>1.2）")
-    L += sec("【Ahr999】", f"・{f1(ah,2,False)}{zone}")
     # 【Binance】 is appended last by publish_btc.add_binance (live www rows -> 【Binance】; daily-dump fallback -> 【Binance（截至 …）】).
     # objective structure section (btc_structure.py via publish_btc.add_structure); omitted on any failure.
     # 【交易模型】 (fengge_section.py via publish_btc.add_fengge, 2026-10-24); main() moves it into forecast_text.
@@ -229,7 +223,10 @@ def main():
     log("built", big, os.path.getsize(big), pre, os.path.getsize(pre), "ai_carry", ai_ok, sorted(ai))
     with open(os.path.join(OUT, "summary_text.txt"), "w") as fh: fh.write(text)
     print(text)
+    # 橫式卡片：失敗時 cards 是 []，其他欄位照常發布。bootstrap 的 Binance 只有約 33 天，算不出 90 天正常範圍，未平倉量改用 Gate（179 天）
+    cards = P.make_cards(stamp, OUT, ("--skip-venue", "binance"))
     if a.mode == "dry-run":
+        P.write_cards_dry(cards, OUT)
         with open(os.path.join(OUT, "repo_summary_text.txt"), "w") as fh: fh.write(cur.get("summary_text", ""))
         with open(os.path.join(OUT, "posgrid.json"), "w") as fh: json.dump(j, fh, ensure_ascii=False, indent=1)
         import difflib
@@ -244,14 +241,16 @@ def main():
     n1 = "btc/" + os.path.basename(big); n2 = "btc/" + os.path.basename(pre)
     u1 = P.pinned(P.gh_put(n1, open(big, "rb").read(), "btc chart " + stamp + " (actions fallback)"), n1)
     u2 = P.pinned(P.gh_put(n2, open(pre, "rb").read(), "btc preview " + stamp + " (actions fallback)"), n2)
+    cards = P.upload_cards(cards, stamp, " (actions fallback)")
     cur3 = repo_json("btc/latest.json")
     if cur3.get("date") != cur.get("date") and not a.force: log("bot published meanwhile; keep the bot's latest.json (images stay, pruned later)"); return
     sm = P.merge_summary(fc, text)
     d = {"date": when.strftime("%Y-%m-%d %H:%M"), "summary_text": sm, "forecast_text": fc, "forecast_parts": P.split_parts(fc), "forecast_merged": sm != text, "change_text": "", "lead_text": lead[:4900], "image_url": u1, "preview_url": u2,
          "source": SOURCE, "ai_text_from": ai_from if ai_ok else None}
+    P.attach_cards(d, cards)
     P.gh_put("btc/latest.json", json.dumps(d, ensure_ascii=False, indent=1).encode(), "btc latest " + stamp + " (actions fallback)")
     log("PUBLISHED", u1)
-    try: P.prune_one("btc_positioning_")
+    try: P.prune_one("btc_positioning_"); P.prune_cards(cards)
     except Exception as e: log("prune fail", e)
 
 

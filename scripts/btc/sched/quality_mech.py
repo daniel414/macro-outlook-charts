@@ -115,7 +115,7 @@ def main():
             r = subprocess.run([PY_, "publish_btc.py", "--dry-run"], cwd=ROOT, capture_output=True, text=True, timeout=900, env=env)
             summ = open(os.path.join(ROOT, "out/publish/summary_send.txt"), encoding="utf-8").read()
             fc = open(os.path.join(ROOT, "out/publish/forecast_send.txt"), encoding="utf-8").read()
-            ss = [s for s in ("大戶", "未平倉量", "資金費率", "Ahr999") if f"【{s}】" in summ]
+            ss = [s for s in ("大戶", "未平倉量", "資金費率") if f"【{s}】" in summ]
             fs = [s for s in ("短線", "中期", "長期") if f"【{s}】" in fc]
             allt = summ + fc
             dr = {"rc": r.returncode, "summary_sections": ss, "forecast_sections": fs,
@@ -128,7 +128,7 @@ def main():
             if r.returncode != 0: P(f"publish dry-run rc={r.returncode}")
             missing = [s for s in ("短線", "中期", "長期") if s not in fs]
             gone = model_gone(r.stderr, missing); dr["model_failed_sections"] = gone
-            smiss = [s for s in ("大戶", "未平倉量", "資金費率", "Ahr999") if s not in ss]
+            smiss = [s for s in ("大戶", "未平倉量", "資金費率") if s not in ss]
             sgone = summary_gone(r.stderr, smiss); dr["summary_removed_sections"] = sgone
             if set(smiss) - set(sgone) or set(missing) - set(gone): P(f"dry-run 段落缺漏 {ss} {fs}")
             if sgone: P("dry-run 沒有有效數據，這些摘要段落沒有發布：" + "、".join(sgone))

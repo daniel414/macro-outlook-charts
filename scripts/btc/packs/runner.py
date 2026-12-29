@@ -186,7 +186,7 @@ def breakout_line():
     if e == "back_inside": return f"・盤整區 {rng} 突破後在 {md} 日線收盤又回到區間內，先前的突破可能是假突破"
     return ""
 
-SUMMARY_SECS = ("大戶", "未平倉量", "資金費率", "Ahr999")
+SUMMARY_SECS = ("大戶", "未平倉量", "資金費率")
 BAD_VALUE = re.compile(r"(?<![A-Za-z0-9_@.#/])(?:nan|NaN|NAN|NaT|inf|(?:None|Infinity|null)(?! (?!BTC|USD)[A-Za-z]))(?:[BKMT]|%)?(?![A-Za-z0-9_])")
 
 def verify_btc(text_summary, text_fc, gone=(), gone_summary=()):
