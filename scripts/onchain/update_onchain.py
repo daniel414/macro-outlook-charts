@@ -4,6 +4,7 @@
 data/backups/onchain_launch_20261117/golive_1128/update_onchain.py。
 產出：onchain_text.txt、onchain_summary.png（兩排總覽）、charts/（單張圖）、onchain_state.json（midlong 讀）、
 <ROOT>/out/onchain_alert_state.json（內部通知用，不推播 LINE），並發布 btc/onchain_latest.json + jpg 到媒體 repo（保留最近 60 份）。
+另有 charts/cards/ 的 8 張卡片，發布時寫進 onchain_latest.json 的 cards；卡片失敗不擋發布。
 不 import publish_btc.py / short_model.py / midlong_model.py。
 用法：update_onchain.py [--dry-run]"""
 import argparse, base64, json, os, re, shutil, sys, time
@@ -53,10 +54,49 @@ def pinned(sha, path):
         time.sleep(3)
     print("WARN pinned: could not verify " + path + ", using raw URL anyway", file=sys.stderr)
     return raw
+CARD_PRE = "btc_onchain_card_"
+CARD_RE = re.compile(r"^btc_onchain_card_\d\d_[a-z]+_(\d{8}_\d{4})(_preview)?\.jpg$")
+CARD_COUNT, CARD_BUDGET = 8, 300   # 超過這個秒數就不再上傳下一張，避免拖到備援的 900 秒逾時
+
+def publish_cards(cards, stamp, outdir):
+    """8 張卡片轉 JPEG 並上傳，回傳 onchain_latest.json 的 cards；任何問題都回傳空清單，不擋發布。"""
+    if len(cards) != CARD_COUNT:
+        print(f"WARN 卡片只有 {len(cards)} 張，本次不發布卡片", file=sys.stderr); return []
+    try:
+        from PIL import Image
+        files = []
+        for c in sorted(cards, key=lambda c: c["order"]):   # 先全部轉檔再上傳
+            big = os.path.join(outdir, f"{CARD_PRE}{c['order']:02d}_{c['id']}_{stamp}.jpg"); small = big[:-4] + "_preview.jpg"
+            im = Image.open(c["path"]).convert("RGB"); im.save(big, "JPEG", quality=90, optimize=True)
+            im.thumbnail((1024, 1024)); im.save(small, "JPEG", quality=85, optimize=True)
+            if os.path.getsize(big) > 10_000_000 or os.path.getsize(small) > 1_000_000: raise ValueError("圖檔超過 LINE 大小上限：" + c["id"])
+            files.append((c, big, small))
+        t0 = time.monotonic(); out = []
+        def up(f):
+            if time.monotonic() - t0 > CARD_BUDGET: raise TimeoutError("卡片上傳逾時")
+            path = "btc/onchain_cards/" + os.path.basename(f)
+            with open(f, "rb") as fh: data = fh.read()
+            return pinned(gh_put(path, data, "btc onchain card " + os.path.basename(f)), path)
+        for c, big, small in files:
+            out.append({**{k: c[k] for k in ("id", "order", "title", "headline", "subtitle", "data_date")}, "image_url": up(big), "preview_url": up(small)})
+        return out
+    except Exception as e:
+        print(f"WARN 卡片發布失敗，本次不附卡片：{type(e).__name__}: {e}", file=sys.stderr); return []
+
+def prune_cards():
+    """只清卡片檔：依 stamp 分組，保留最近 KEEP 個 stamp。"""
+    r = requests.get(API + "btc/onchain_cards", headers=H(), timeout=60)
+    if r.status_code != 200: return
+    imgs = [(m.group(1), f) for f in r.json() if (m := CARD_RE.match(f["name"]))]
+    old = set(sorted({s for s, _ in imgs})[:-KEEP])
+    for s, f in imgs:
+        if s in old:
+            requests.delete(API + f["path"], headers=H(), json={"message": "prune " + f["name"], "sha": f["sha"], "branch": "main"}, timeout=60)
+
 def prune(pre="btc_onchain_"):
     r = requests.get(API + "btc", headers=H(), timeout=60)
     if r.status_code != 200: return
-    imgs = [f for f in r.json() if f["name"].startswith(pre) and f["name"].endswith(".jpg")]
+    imgs = [f for f in r.json() if f["name"].startswith(pre) and not f["name"].startswith(CARD_PRE) and f["name"].endswith(".jpg")]
     stamps = sorted({re.sub(r"(_preview)?\.jpg$", "", f["name"]) for f in imgs}); old = set(stamps[:-KEEP])
     for f in imgs:
         if re.sub(r"(_preview)?\.jpg$", "", f["name"]) in old:
@@ -87,11 +127,15 @@ def main():
     j["levels"] = {k: R["state"][k] for k in ("data_date", "cycle", "sth", "tmm", "realized", "lth", "bb_overheated", "bb_heated", "bb_cool", "bb_over",
                                                "cycle_low", "cycle_low_date", "ath", "ath_date", "stood_sth", "stood_sth_date", "sth_bbz")}
     j["watch"] = R["watch"]
+    cards = publish_cards(R["cards"], stamp, pd_)
+    if cards: j["cards"], j["cards_data_date"] = cards, R["state"]["data_date"]
     sha = gh_put("btc/onchain_latest.json", json.dumps(j, ensure_ascii=False, indent=1).encode(), "btc onchain latest " + stamp)
     try:
         import watch_notify
         watch_notify.after_publish(j, sha)
     except Exception as e:
         print("onchain watch：發布後檢查失敗：" + type(e).__name__, file=sys.stderr)
+    try: prune_cards()
+    except Exception as e: print("WARN 清理舊卡片失敗：" + type(e).__name__, file=sys.stderr)
     prune(); print("published", sha, j["image_url"], file=sys.stderr)
 if __name__ == "__main__": main()

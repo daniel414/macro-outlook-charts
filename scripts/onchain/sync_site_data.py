@@ -13,7 +13,9 @@ sys.path.insert(0, str(HERE))
 import onchain_selfchart as S0
 import onchain_six  # updates S0.SERIES
 
-STEMS = sorted(set(S0.SERIES.values()) | {"bv-hodl-waves"})
+STEMS = sorted(set(S0.SERIES.values()) | {"bv-hodl-waves",
+    # 卡片與總經句另外用到的檔（onchain_cards.py、onchain_six._macro_line）
+    "bv-lth-realized-loss-24h", "bv-top-balanced", "md-dxy", "md-dgs10", "md-dgs2"})
 DEST = HERE / "site_data"
 LOCAL = Path(os.environ.get("ONCHAIN_DATA_DIR") or S0.SITE_LOCAL)
 UA = {"User-Agent": "4dan-fallback-onchain-sync/1.0"}

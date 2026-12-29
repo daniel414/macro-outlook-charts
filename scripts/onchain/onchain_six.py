@@ -75,6 +75,10 @@ def text(A, price, M, now, D):
     # 2026-12-08：AVIV 兩位小數若和前文「過去三輪」的 NUPL／LTH MVRV 撞號，全文數字重複自檢會擋下發布；
     # 這時 AVIV 改寫三位小數（仍是同一個值），不省略數字。
     _prev_nums = {f"{x[k]:.2f}" for x in past for k in ("nupl", "lthm")} | {f"{c['nupl']:.2f}", f"{c['lthm']:.2f}", f"{v['LTHSOPR']:.2f}"}
+    if sm_txt in _prev_nums:
+        for _nd in (3, 4):
+            _cand = f"{sm:.{_nd}f}"
+            if _cand not in _prev_nums and _cand != aviv_txt: sm_txt = _cand; break
     if aviv_txt != sm_txt and aviv_txt in _prev_nums:
         for _nd in (3, 4):
             _cand = f"{v['AVIV']:.{_nd}f}"
@@ -249,6 +253,55 @@ def check_all(T):
         if n != 1: errs.append(f"意思重複或缺：{name} 出現 {n} 次")
     return errs, warns, prices
 
+# 給一般讀者看的圖文不出現這些術語；onchain_cards 也用同一份。
+JARGON = r"[σΣς]|標準差|标准差|百分位|百分位數|變異數|方差|常態分布|常態分佈|對數|非線性|統計區間|(?i:sigma)"
+
+def _macro_line(line, day):
+    """「・總經：」那一行的美元、10 年期、2 年期改用資料日（含）以前最後一筆；做不到就回傳原句並警告。"""
+    try:
+        s = {}
+        for stem in ("md-dxy", "md-dgs10", "md-dgs2"):
+            pts = S0.load_site_json(stem)[0]["points"]
+            s[stem] = pd.Series({pd.Timestamp(q["time"]): q["value"] for q in pts if q.get("value") is not None}, dtype=float).sort_index().loc[:day]
+            if s[stem].empty: raise ValueError(stem + " 在資料日以前沒有資料")
+        dates = {k: str(x.index[-1].date()) for k, x in s.items()}
+        if len(set(dates.values())) != 1: raise ValueError(f"三筆日期不同 {dates}")
+        m = re.match(r"(・總經：美元 )\d{1,2}/\d{1,2}( 收在 )[\d.]+(.*；10 年期 )[\d.]+(%、2 年期 )[\d.]+(.*)$", line)
+        if not m: raise ValueError("句型不符")
+        dxy, y10, y2 = (s[k] for k in ("md-dxy", "md-dgs10", "md-dgs2"))
+        return f"{m[1]}{md(dxy.index[-1])}{m[2]}{dxy.iloc[-1]:.2f}{m[3]}{y10.iloc[-1]:.2f}{m[4]}{y2.iloc[-1]:.2f}{m[5]}"
+    except Exception as e:
+        print("WARN 總經句保留原句：", e, file=sys.stderr); return line
+
+def rewrite(T, D, day):
+    """正式文字改成搭配卡片的版本：刪 STH-NUPL、獲利供給與總經對齊資料日、術語改白話。不合規則時丟例外。"""
+    lines = T.split("\n"); drop = [l for l in lines if l.startswith("・短期持有者未實現損益｜STH-NUPL")]
+    if len(drop) != 1: raise ValueError(f"STH-NUPL 行數為 {len(drop)}，應為 1")
+    ps, sp = float(D.at[day, "PSIP"]), float(D.at[day, "STHPSIP"])
+    if not (np.isfinite(ps) and np.isfinite(sp)): raise ValueError("資料日沒有獲利供給數值")
+    out = []
+    for l in lines:
+        if l in drop: continue
+        if l.startswith("・獲利供給占比｜"):
+            l = (f"・獲利供給占比｜{md(day)} 是 {ps:.1f}%，" + ("已經跌破五成，過去這是週期底部區常見的訊號。" if ps < 50 else "還在五成上面，全市場還沒痛到過去熊市底部的程度。")
+                 + f"短期持有者只剩 {sp:.1f}% 還在賺。")
+        elif l.startswith("・總經："): l = _macro_line(l, day)
+        out.append(l)
+    N = "\n".join(out)
+    N = N.replace("低於長期平均下方兩個標準差", "已進入歷史上較少見的偏低範圍").replace("低於長期平均下方一個標準差", "低於長期平均，已在常見區間下方")
+    bad = re.search(JARGON + "|STH-NUPL|距離", N)
+    if bad: raise ValueError("仍有不應出現的文字：" + bad.group(0))
+    if N.split("\n")[1] != lines[1]: raise ValueError("頂部第二行被改動")
+    return N
+
+def make_cards(D, A, imgdir):
+    """卡片失敗不擋報告：記錄錯誤並回傳空清單，讓 Worker 退回舊回覆。"""
+    try:
+        import onchain_cards
+        return onchain_cards.produce_cards(D, A, imgdir)
+    except Exception as e:
+        print(f"WARN 卡片產生失敗，本次不附卡片：{type(e).__name__}: {e}", file=sys.stderr); return []
+
 def macro():
     """總經數字：以子程序跑 midlong_model.py（不 import）；box 與 charts repo 兩種目錄結構都找得到。"""
     for c in (os.path.join(ROOT, "scripts", "midlong_model.py"), os.path.join(ROOT, "btc", "midlong_model.py")):
@@ -293,8 +346,24 @@ def produce(imgdir, now=None):
     D, meta = S0.load(); BC = S0.binance_cycle(); A = S0.analyse(D, meta, BC)
     price = S0.spot() or float(D["P"].dropna().iloc[-1]); M = macro()
     T, extra = text(A, price, M, now, D)
+    # 2026-12-23：週線 MA200／日線 MA120 的價位若和內文其他價位相差在「價位重複」容許範圍內（例如真實市場均價），
+    # 自檢會擋下發布；這時該均線只寫名稱、不重複寫出價位，其餘內容不變。
+    for _lab in ("週線 MA200 的 ", "MA120 的 "):
+        _m = re.search(re.escape(_lab) + r"(\d{1,3}(?:,\d{3})+)", T)
+        if not _m: continue
+        _val = float(_m.group(1).replace(",", ""))
+        _others = [float(x.replace(",", "")) for x in re.findall(r"(?<![\d/.])(\d{1,3}(?:,\d{3})+)(?![\d/])", T.replace(_m.group(0), "", 1))]
+        if any(abs(_val - o) <= max(60, o * 0.0006) for o in _others):
+            T = T.replace(_m.group(0), _lab[:-len(" 的 ")], 1)
     paths, op, sp = charts(D, A, None, imgdir, now, price)
     errs, warns, prices = check_all(T)
+    if not errs:   # 原文自檢沒過就維持原本行為（由 update_onchain 擋下）；改寫後沒過則退回原文
+        try:
+            T2 = rewrite(T, D, A["today"]); r2 = check_all(T2)
+            if r2[0]: raise ValueError("改寫後自檢失敗：" + "; ".join(r2[0]))
+            T, (errs, warns, prices) = T2, r2
+        except Exception as e: print("WARN 保留改寫前的文字：", e, file=sys.stderr)
+    cards = make_cards(D, A, imgdir)
     v, c = A["v"], A["cur"]
     st = {"generated": now.isoformat(timespec="seconds"), "data_date": str(A["today"].date()), "data_md": md(A["today"]), "price": price,
           "cycle": text_cycle(T), "ath": c["topP"], "ath_date": ymd(c["top"]), "cycle_low": c["lowP"], "cycle_low_date": ymd(c["low"]),
@@ -303,7 +372,7 @@ def produce(imgdir, now=None):
           "stood_sth_month": (int(A["sth_ok"].month) if A["sth_ok"] is not None else None), "below_sth_now": price < v["STHRP"]}
     fresh = all(t == "site" for t, _ in meta.values()) and (pd.Timestamp(now.date()) - A["today"]).days <= 4
     return dict(T=T, now=now, price=price, A=A, meta=meta, BC=BC, M=M, extra=extra, paths=paths, overview=op, small=sp,
-                errs=errs, warns=warns, prices=prices, state=st, alert=cross_state(D, now), fresh=fresh, watch=watch_data(D, A["today"]))
+                errs=errs, warns=warns, prices=prices, state=st, alert=cross_state(D, now), fresh=fresh, watch=watch_data(D, A["today"]), cards=cards)
 
 def text_cycle(T):
     m = re.search(r"目前週期位置：([^\n]+)", T); return m.group(1).rstrip("。") if m else None
