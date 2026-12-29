@@ -549,9 +549,10 @@ V2_ASTRO=Path("/workspace/4dan-site/web/src/pages/zh-tw/btc/index.astro")
 V2_BASE="https://4dan.app/zh-tw/btc/#"
 V2_IDS=["hist_risk","cost","puell","mvrv","mvrvz","fees","terminal","mctc","mctc_minor"]
 V2_DEFAULT_WEIGHTS={"puell":1,"mvrv":1,"mvrvz":1,"fees":1,"terminal":1,"mctc":1,"mctc_minor":1,"rhodl":0,"supply":0}
-# 已在網站確認存在的錨點；V2_PLANNED 是網站之後要補上的專屬錨點。
-V2_LINKS={"hist_risk":"onchain-historical-risk","cost":"lost","mvrv":"mvrv-bands","mvrvz":"mvrv-z","fees":"fees"}
-V2_PLANNED={"puell":"puell-multiple","mvrv":"mvrv","terminal":"terminal-price","mctc":"mctc","mctc_minor":"mctc-micro"}
+# 已在網站確認存在的錨點（2026-12-30：9 張卡片都已接上專屬圖表）；V2_PLANNED 是網站之後要補上的專屬錨點。
+V2_LINKS={"hist_risk":"onchain-historical-risk","cost":"lost","puell":"puell-multiple","mvrv":"mvrv","mvrvz":"mvrv-z","fees":"fees",
+          "terminal":"terminal-price","mctc":"mctc","mctc_minor":"mctc-micro"}
+V2_PLANNED={}
 V2_LEVELS=[(0.2,"低檔"),(0.4,"偏低"),(0.6,"中間"),(0.8,"偏高"),(1.01,"高檔")]
 _V2_CACHE={}              # stem -> (obj, 來源, 最後日期)；每次產生卡片前清空
 _V2_NET={"down":False}    # 這次執行已確認網站連不上或被擋，就不再逐檔嘗試
