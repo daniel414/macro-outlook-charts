@@ -270,6 +270,23 @@ def cross_state(D, now):
             "any_cross": any(v["crossed"] for v in lines.values()), "crossed": [k for k, v in lines.items() if v["crossed"]],
             "notify": "internal_manager_only", "line_push": False}
 
+def watch_data(D, day):
+    """自動監控用：只用資料日（含）以前的每日資料，不使用即時價。"""
+    H = D.loc[:day]
+    def val(c):
+        x = float(H[c].dropna().iloc[-1])
+        if not np.isfinite(x): raise ValueError("watch: invalid " + c)
+        return x
+    risk = round(val("RISK"), 3)
+    aviv = val("AVIV")
+    avrow = {k: val(k) for k in ("AVm2", "AVm15", "AVm1", "AVp1", "AVp15", "AVp2")}
+    zone = av_zone(aviv, avrow)[1]
+    close = float(D.at[day, "P"])
+    if not np.isfinite(close): raise ValueError("watch: invalid btc_close")
+    return {"data_date": str(day.date()), "risk": risk, "aviv": aviv, "aviv_zone": zone,
+            "aviv_extreme_cheap": int(zone == "極度便宜"), "risk_below_0_1": int(risk < 0.1),
+            "btc_close": close}
+
 def produce(imgdir, now=None):
     """正式與樣稿共用：一次抓價，同一個時間點產生文字、圖、自檢、midlong 用的狀態與內部通知狀態。"""
     now = now or datetime.now(TZ); os.makedirs(imgdir, exist_ok=True)
@@ -286,7 +303,7 @@ def produce(imgdir, now=None):
           "stood_sth_month": (int(A["sth_ok"].month) if A["sth_ok"] is not None else None), "below_sth_now": price < v["STHRP"]}
     fresh = all(t == "site" for t, _ in meta.values()) and (pd.Timestamp(now.date()) - A["today"]).days <= 4
     return dict(T=T, now=now, price=price, A=A, meta=meta, BC=BC, M=M, extra=extra, paths=paths, overview=op, small=sp,
-                errs=errs, warns=warns, prices=prices, state=st, alert=cross_state(D, now), fresh=fresh)
+                errs=errs, warns=warns, prices=prices, state=st, alert=cross_state(D, now), fresh=fresh, watch=watch_data(D, A["today"]))
 
 def text_cycle(T):
     m = re.search(r"目前週期位置：([^\n]+)", T); return m.group(1).rstrip("。") if m else None
