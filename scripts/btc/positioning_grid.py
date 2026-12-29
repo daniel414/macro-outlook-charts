@@ -18,7 +18,8 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from matplotlib.ticker import FuncFormatter, MaxNLocator, MaxNLocator
 from PIL import Image
-from btcsent.common import connect, OUT_DIR
+from btcsent.common import connect, OUT_DIR, valid_num, json_safe
+from btcsent import price as PX
 from btcsent.price import bucket_start, get_klines
 from btcsent.positioning import load as load_okx_pos, pos_con
 
@@ -110,11 +111,13 @@ def freshen(tf, fails):
             fails.append(f"posdata_refetch: {e!r}")
 
 
-def fresh(key, s, max_age):
-    """Last value of s, or None (recorded in STALE) when its timestamp is older than max_age seconds."""
+def fresh(key, s, max_age, positive=False):
+    """Last value of s, or None when it is invalid (NaN/inf; <= 0 with positive=True) or older than max_age seconds (recorded in STALE)."""
     if s is None or s.empty:
         return None
-    ts, v = int(s.index[-1]), float(s.iloc[-1])
+    ts, v = int(s.index[-1]), valid_num(s.iloc[-1], positive)
+    if v is None:
+        return None
     asof = datetime.fromtimestamp(ts, TZ).strftime("%m/%d %H:%M"); ASOF[key] = asof
     if time.time() - ts > max_age:
         STALE[key] = {"value": round(v, 8), "asof": asof + " UTC+8"}
@@ -143,7 +146,7 @@ def ahr999_series():
     gm = np.exp(np.log(s).rolling(200).mean())
     age = (s.index - pd.Timestamp("2009-01-03")).days.values
     gv = 10 ** (5.84 * np.log10(age) - 17.01)
-    return pd.DataFrame({"price": s, "gm": gm, "ahr": (s / gm) * (s / gv)}).dropna()
+    return pd.DataFrame({"price": s, "gm": gm, "ahr": (s / gm) * (s / gv)}).replace([np.inf, -np.inf], np.nan).dropna()
 
 
 def style(ax):
@@ -242,7 +245,29 @@ def binance_tf(con, step, start, end):
     if df.empty:
         return df
     df["b"] = (df.ts // step) * step
+    num_cols = [c for c in df.columns if c not in ("ts", "b", "src")]
+    df[num_cols] = df[num_cols].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    for c in ("oi_usd", "oi_btc"):
+        if c in df: df[c] = df[c].where(df[c] > 0)
     out = df.groupby("b").last(); out.attrs["last_ts"] = int(df.ts.iloc[-1]); return out
+
+
+def binance_fields(bn, tf):
+    """最新 bucket 的 Binance 欄位（內部 JSON）。該 bucket 沒有有效值的欄位是 None，不往前找舊值；
+    bucket 本身超過 tf_max(tf)（與其他交易所同一規則，例如只剩每日檔）時全部是 None，原值記在 STALE。"""
+    if bn.empty: return {}
+    lb, ts = bn.iloc[-1], int(bn.index[-1])
+    v = lambda c, positive=False: valid_num(lb.get(c), positive)
+    ls = lambda c: None if v(c) is None else lsdelta(v(c))
+    tp, ga = v("top_position"), v("global_account")
+    out = {"binance_多空差值_全部": ls("global_account"), "binance_多空差值_大戶持倉": ls("top_position"), "binance_多空差值_大戶帳戶": ls("top_account"),
+           "binance_巨鯨散戶差": None if tp is None or ga is None else tp - ga,
+           "binance_未平倉_usd": v("oi_usd", True), "binance_主動買賣比": v("taker_ratio")}
+    if time.time() - ts > tf_max(tf):
+        asof = datetime.fromtimestamp(ts, TZ).strftime("%m/%d %H:%M") + " UTC+8"
+        STALE.update({k: {"value": round(x, 8), "asof": asof} for k, x in out.items() if x is not None})
+        out = dict.fromkeys(out)
+    return out
 
 
 BN_COL = "#c77dff"; BN_LAB = "Binance"
@@ -277,11 +302,21 @@ def _in_tag(ax, y, text, color, fontsize=10):
 LEV_META = {}   # 內部：K 線來源與 CVD 缺值，只進 JSON，不上圖
 
 
+def no_data(ax, text):
+    """整格沒有有效資料：清掉刻度與格線，只留外框和置中的說明。"""
+    ax.clear(); ax.set_facecolor(TH["panel"]); ax.grid(False); ax.set_xticks([]); ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_visible(True); sp.set_color(TH["grid"]); sp.set_linewidth(0.5)
+    ax.text(0.5, 0.5, text, transform=ax.transAxes, ha="center", va="center", fontsize=14, color=TH["muted"])
+
+
 def draw_leverage_stack_cell(ax):
-    """右上角：價→OI合計K→CVD合計→OI加權費率（CoinGlass 序／配色）。"""
+    """右上角：價→OI合計K→CVD合計→OI加權費率（CoinGlass 序／配色）。
+    每個來源、每一格各自處理失敗：缺的來源排除，完全沒有資料的那一格顯示「暫無資料」，其他格照常畫。錯誤只寫 stderr。"""
     LEV_META.clear()
     import leverage_cvd as L
     from matplotlib.gridspec import GridSpecFromSubplotSpec
+    for host, code in PX.DENIED.items(): L.note_denied(host, code)   # get_klines 已被拒的主機，這裡不再請求
     ss = ax.get_subplotspec()
     fig = ax.figure
     ax.remove()
@@ -294,6 +329,12 @@ def draw_leverage_stack_cell(ax):
         a.tick_params(colors=TH["muted"], labelsize=9)
         a.grid(True, color=TH["grid"], lw=0.5, alpha=0.8)
 
+    def src(name, fn, default):
+        try: return fn()
+        except Exception as e:
+            L.warn(name, e); return default
+    gone = lambda: ([], {"kind": "missing", "missing": True, "n": 0})
+
     days = 10.0
     hours = int(days * 24)
     # v4：完整 OHLC + 合約 CVD 僅原始 taker
@@ -301,25 +342,26 @@ def draw_leverage_stack_cell(ax):
         if NO_OKX: raise RuntimeError("omit_okx")
         candles, _pm = L.fetch_okx_perp_candles(hours + 5)
     except Exception:
-        candles, _pm = L.fetch_bn_spot_ohlc(hours + 5)
-    if not candles:
-        raise RuntimeError("no OHLC candles for leverage stack")
+        candles, _pm = src("price", lambda: L.fetch_bn_spot_ohlc(hours + 5), ([], {}))
     price_by_ts = {int(c["ts"]): float(c["c"]) for c in candles}
-    start_ts = candles[0]["ts"]; end_ts = candles[-1]["ts"] + 3600
+    if candles:
+        start_ts = candles[0]["ts"]; end_ts = candles[-1]["ts"] + 3600
+    else:   # 沒有價格時，其他格仍用同樣長度的時間軸
+        end_ts = (int(time.time()) // 3600 + 1) * 3600; start_ts = end_ts - (hours + 5) * 3600
     xlim = (
         mdates.date2num(datetime.fromtimestamp(start_ts, timezone.utc)),
         mdates.date2num(datetime.fromtimestamp(end_ts, timezone.utc)),
     )
 
-    okx_f, okx_fm = ([], {"kind": "excluded", "n": 0}) if NO_OKX else L.fetch_okx_futures_cvd(hours + 10, price_by_ts=price_by_ts)
-    bitget_f, bitget_fm = L.fetch_bitget_futures_cvd(hours + 10, price_by_ts=price_by_ts)
+    okx_f, okx_fm = ([], {"kind": "excluded", "n": 0}) if NO_OKX else src("futures CVD okx", lambda: L.fetch_okx_futures_cvd(hours + 10, price_by_ts=price_by_ts), gone())
+    bitget_f, bitget_fm = src("futures CVD bitget", lambda: L.fetch_bitget_futures_cvd(hours + 10, price_by_ts=price_by_ts), gone())
     fut, fut_meta = L.merge_delta_series(([] if NO_OKX else [("OKX", okx_f, okx_fm)]) + [
         ("Bitget", bitget_f, bitget_fm),
         ("Gate", [], {"kind": "excluded_estimate", "n": 0}),
         ("Bybit", [], {"kind": "unavailable", "n": 0, "error": "無公開歷史 taker"}),
     ])
-    bn_s, bn_sm = L.fetch_bn_spot_delta(hours + 10)
-    okx_s, okx_sm = ([], {"kind": "excluded", "n": 0}) if NO_OKX else L.fetch_okx_spot_delta(hours + 10, price_by_ts=price_by_ts)
+    bn_s, bn_sm = src("spot CVD binance", lambda: L.fetch_bn_spot_delta(hours + 10), gone())
+    okx_s, okx_sm = ([], {"kind": "excluded", "n": 0}) if NO_OKX else src("spot CVD okx", lambda: L.fetch_okx_spot_delta(hours + 10, price_by_ts=price_by_ts), gone())
     cb_s, cb_sm = L.fetch_coinbase_spot_delta(hours + 10)
     spot, spot_meta = L.merge_delta_series([("Binance", bn_s, bn_sm)] + ([] if NO_OKX else [("OKX", okx_s, okx_sm)]) + [("Coinbase", cb_s, cb_sm)])
     LEV_META.update(price={k: _pm.get(k) for k in ("source", "spot_source", "n", "start_ts", "end_ts")},
@@ -328,70 +370,90 @@ def draw_leverage_stack_cell(ax):
     # omit_okx：合約 CVD 只剩 Bitget（API 只給約 30 根 1H），蓋不到視窗一半就不畫，避免右側只剩一小段
     if NO_OKX and fut and (fut[-1]["ts"] - fut[0]["ts"]) < 0.5 * hours * 3600:
         fut, fut_meta = [], {"included": [], "start_ts": spot_meta.get("start_ts"), "end_ts": spot_meta.get("end_ts")}
-    oi_venues, _ = L.fetch_oi_venues(hours + 10)
+    oi_venues, _ = src("OI", lambda: L.fetch_oi_venues(hours + 10), ({}, {}))
     for r in oi_venues.get("bybit") or []:
         if not r.get("usd"):
             px = price_by_ts.get(int(r["ts"])) or 0
             r["usd"] = float(r.get("btc") or 0) * px
-    oi_candles, oi_meta = L.aggregate_oi_candles(oi_venues, price_by_ts, hours + 2)
-    oi_maps = {n: {int(r["ts"]): float(r.get("usd") or 0) for r in rows} for n, rows in oi_venues.items()}
-    fund, fund_meta = L.fetch_funding_oi_weighted(oi_maps, n=80)
+    oi_candles, oi_meta = src("OI aggregate", lambda: L.aggregate_oi_candles(oi_venues, price_by_ts, hours + 2), ([], {}))
+    oi_maps = {n: {int(r["ts"]): float(r["usd"]) for r in rows if L.valid(r.get("usd"), True)} for n, rows in oi_venues.items()}
+    fund, fund_meta = src("funding", lambda: L.fetch_funding_oi_weighted(oi_maps, n=80), ([], {}))
+    LEV_META["oi"] = {"included": oi_meta.get("included") or []}
 
     fx, fy = L.cum_delta(fut, start_ts)
     sx, sy = L.cum_delta(spot, start_ts)
 
-    a0 = axes[0]
-    L.draw_candles(a0, candles, width_days=1/24*0.65)
-    a0.set_xlim(*xlim)
-    lo = min(c["l"] for c in candles); hi = max(c["h"] for c in candles)
-    pad = (hi - lo) * 0.10; a0.set_ylim(lo - pad, hi + pad)
-    a0.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
-    a0.yaxis.set_major_locator(MaxNLocator(3))
-    _in_tag(a0, candles[-1]["c"], f"{candles[-1]['c']:,.0f}", TH["title"], 10)
-    a0.set_title("槓桿力道 · 價→OI→CVD→費率（10D·原始 taker）", fontsize=13, fontweight="bold", color=TH["title"], loc="left", pad=6)
-    a0.tick_params(labelbottom=False)
+    def price_panel(a0):
+        if not candles: return False
+        L.draw_candles(a0, candles, width_days=1/24*0.65)
+        a0.set_xlim(*xlim)
+        lo = min(c["l"] for c in candles); hi = max(c["h"] for c in candles)
+        pad = (hi - lo) * 0.10; a0.set_ylim(lo - pad, hi + pad)
+        a0.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+        a0.yaxis.set_major_locator(MaxNLocator(3))
+        _in_tag(a0, candles[-1]["c"], f"{candles[-1]['c']:,.0f}", TH["title"], 10)
+        a0.tick_params(labelbottom=False)
+        return True
 
-    a1 = axes[1]
-    L.draw_candles(a1, oi_candles, width_days=1/24*0.65, up="#0ecb81", dn="#f6465d")
-    a1.set_xlim(*xlim)
-    if oi_candles:
+    def oi_panel(a1):
+        if not oi_candles: return False
+        L.draw_candles(a1, oi_candles, width_days=1/24*0.65, up="#0ecb81", dn="#f6465d")
+        a1.set_xlim(*xlim)
         lo = min(c["l"] for c in oi_candles); hi = max(c["h"] for c in oi_candles)
         pad = (hi - lo) * 0.10 or 1e8
         a1.set_ylim(lo - pad, hi + pad)
-        _in_tag(a1, oi_candles[-1]["c"]/1e9, f"OI ${oi_candles[-1]['c']/1e9:.2f}B", "#4c82fb", 9)
-    a1.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v/1e9:.1f}B"))
-    a1.tick_params(labelbottom=False)
+        _in_tag(a1, oi_candles[-1]["c"], f"OI ${oi_candles[-1]['c']/1e9:.2f}B", "#4c82fb", 9)   # y 用資料單位（USD）；原本除以 1e9，標籤會掉到下方 Ahr999 圖例上
+        a1.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v/1e9:.1f}B"))
+        a1.tick_params(labelbottom=False)
+        return True
 
-    a2 = axes[2]
-    if len(fx):
-        a2.plot(L.to_num(fx), fy/1e6, color="#4c82fb", lw=2.0, label="合約 "+"+".join(fut_meta.get("included") or []))
-        _in_tag(a2, fy[-1]/1e6, f"合約 {fy[-1]/1e6:+.1f}M", "#4c82fb", 9)
-    if len(sx):
-        a2.plot(L.to_num(sx), sy/1e6, color="#f0b90b", lw=2.0, label="現貨 "+"+".join(spot_meta.get("included") or []))
-        _in_tag(a2, sy[-1]/1e6, f"現貨 {sy[-1]/1e6:+.1f}M", "#f0b90b", 9)
-    a2.axhline(0, color=TH["muted"], lw=0.5); a2.set_xlim(*xlim)
-    a2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}M"))
-    if len(fx) or len(sx): a2.legend(loc="upper left", fontsize=8, frameon=False, labelcolor=TH["text"], ncol=1)
-    else: a2.set_yticks([])   # 沒有 CVD 資料：不留 +0M 刻度，免得被看成數值是 0
-    a2.tick_params(labelbottom=False)
+    def cvd_panel(a2):
+        if not (len(fx) or len(sx)): return False
+        if len(fx):
+            a2.plot(L.to_num(fx), fy/1e6, color="#4c82fb", lw=2.0, label="合約 "+"+".join(fut_meta.get("included") or []))
+            _in_tag(a2, fy[-1]/1e6, f"合約 {fy[-1]/1e6:+.1f}M", "#4c82fb", 9)
+        if len(sx):
+            a2.plot(L.to_num(sx), sy/1e6, color="#f0b90b", lw=2.0, label="現貨 "+"+".join(spot_meta.get("included") or []))
+            _in_tag(a2, sy[-1]/1e6, f"現貨 {sy[-1]/1e6:+.1f}M", "#f0b90b", 9)
+        a2.axhline(0, color=TH["muted"], lw=0.5); a2.set_xlim(*xlim)
+        a2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}M"))
+        a2.legend(loc="upper left", fontsize=8, frameon=False, labelcolor=TH["text"], ncol=1)
+        # omit_okx 時合約線本來就不畫（見上），不是缺資料，不標註
+        miss = "現貨" if not len(sx) else "合約" if not len(fx) and not NO_OKX else ""
+        if miss: a2.text(0.01, 0.04, miss + "暫無資料", transform=a2.transAxes, fontsize=9, color=TH["muted"], va="bottom")
+        a2.tick_params(labelbottom=False)
+        return True
 
-    a3 = axes[3]
-    fo = [r for r in fund if r["ts"] >= start_ts - 8*3600]
-    if fo:
+    def fund_panel(a3):
+        fo = [r for r in fund if r["ts"] >= start_ts - 8*3600 and L.valid(r["pct"]) is not None]
+        if not fo: return False
         xs = L.to_num([r["ts"] for r in fo]); ys = [r["pct"] for r in fo]
         cols = [TH["up"] if y >= 0 else TH["down"] for y in ys]
         a3.bar(xs, ys, width=7.5/24, align="center", color=cols, alpha=0.9)
         _in_tag(a3, ys[-1], f"加權 {ys[-1]:+.4f}%", TH["up"] if ys[-1] >= 0 else TH["down"], 9)
-    a3.axhline(0, color=TH["muted"], lw=0.5); a3.set_xlim(*xlim)
-    a3.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.3f}%"))
-    a3.xaxis.set_major_locator(mdates.DayLocator(interval=2, tz=TZ))
-    a3.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d", tz=TZ))
+        a3.axhline(0, color=TH["muted"], lw=0.5); a3.set_xlim(*xlim)
+        a3.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.3f}%"))
+        return True
+
+    drawn = {}
+    for a, key, name, fn in zip(axes, ("price", "oi", "cvd", "funding"), ("價格", "未平倉量", "CVD ", "加權資金費率"), (price_panel, oi_panel, cvd_panel, fund_panel)):
+        drawn[key] = bool(src(f"panel {key}", lambda: fn(a), False))
+        if not drawn[key]:
+            L.warn(f"panel {key}", "沒有有效資料"); no_data(a, name + "暫無資料")
+    LEV_META["panels"] = drawn
+    axes[0].set_title("槓桿力道 · 價→OI→CVD→費率（10D·原始 taker）", fontsize=13, fontweight="bold", color=TH["title"], loc="left", pad=6)
+    # 日期刻度放在最下面那個有資料的格
+    low = next((a for a, ok in reversed(list(zip(axes, drawn.values()))) if ok), None)
+    if low is not None:
+        low.xaxis.set_major_locator(mdates.DayLocator(interval=2, tz=TZ))
+        low.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d", tz=TZ))
+        low.tick_params(labelbottom=True)
     def _ft(ts):
         return datetime.fromtimestamp(ts, TZ).strftime("%m/%d %H:%M") if ts else "—"
-    a3.text(0, -0.32,
-            (f"CVD {_ft(fut_meta.get('start_ts'))}→{_ft(fut_meta.get('end_ts'))} · " if len(fx) or len(sx) else "") +
-            f"OI合計 {_ft(oi_meta.get('start_ts'))}→{_ft(oi_meta.get('end_ts'))} · 原始taker·非fapi",
-            transform=a3.transAxes, fontsize=8, color=TH["muted"], va="top")
+    axes[3].text(0, -0.32,
+            (f"CVD {_ft(fut_meta.get('start_ts'))}→{_ft(fut_meta.get('end_ts'))} · " if drawn["cvd"] else "") +
+            (f"OI合計 {_ft(oi_meta.get('start_ts'))}→{_ft(oi_meta.get('end_ts'))} · " if drawn["oi"] else "") + "原始taker·非fapi",
+            transform=axes[3].transAxes, fontsize=8, color=TH["muted"], va="top")
     return axes
 
 
@@ -407,8 +469,12 @@ def main():
     end_b = bucket_start(int(now), step) + step; start_b = end_b - a.bars * step
     con = sqlite3.connect(PDB)
     S = lambda src, m, tf=a.tf: gate_series(con, m, tf, start_b, end_b) if src == "gate" else series(con, src, m, tf, start_b, end_b)
-    kl, exch = get_klines(a.tf.lower(), int(start_b), int(end_b)); kl = kl[(kl.index >= start_b) & (kl.index < end_b)]
     fails, cur = [], {}
+    try:
+        kl, exch = get_klines(a.tf.lower(), int(start_b), int(end_b)); kl = kl[(kl.index >= start_b) & (kl.index < end_b)]
+        btc = valid_num(kl.c.iloc[-1], True)
+    except Exception as e:   # 所有價格來源都失敗：其他格與數據照常，標題不寫現價
+        btc = None; fails.append(f"price: {e!r}")
     freshen(a.tf, fails)
     global BN_LAST, BN_LAB
     bn = binance_tf(con, step, start_b, end_b)
@@ -430,23 +496,23 @@ def main():
     axs = [fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[1, 0])]
     for ax in axs:
         style(ax)
-    xlim = (num([start_b])[0], num([end_b])[0])
     last = lambda s: (float(s.iloc[-1]), datetime.fromtimestamp(int(s.index[-1]), TZ).strftime("%m/%d %H:%M")) if s is not None and not s.empty else (None, None)
     pctl = lambda s: float((s < s.iloc[-1]).mean() * 100)
 
     # 0 槓桿力道堆疊（多所合計）
     ax = axs[0]
     o, g = (None if NO_OKX else S("okx", "oi_usd")), S("gate", "oi_usd")
-    vo, vg = (None if NO_OKX else fresh("未平倉_okx_usd", o, tf_max(a.tf))), fresh("未平倉_gate_usd", g, tf_max(a.tf))
+    vo, vg = (None if NO_OKX else fresh("未平倉_okx_usd", o, tf_max(a.tf), True)), fresh("未平倉_gate_usd", g, tf_max(a.tf), True)
     cur.update({"未平倉_gate_usd": vg} if NO_OKX else {"未平倉_okx_usd": vo, "未平倉_gate_usd": vg})
+    spec = ax.get_subplotspec()
     try:
         draw_leverage_stack_cell(ax); LEV_META["drawn"] = True
     except Exception as e:
         import traceback; traceback.print_exc()
         LEV_META.update(drawn=False, error=f"{type(e).__name__}: {e}")
-        ax.text(0.5, 0.5, f"槓桿力道暫不可用\n{type(e).__name__}", transform=ax.transAxes,
-                ha="center", va="center", color=TH["down"], fontsize=12)
-        head(ax, "槓桿力道（暫不可用）", "見日誌", "降級", "—")
+        # 原本的 ax 可能已移除、內層座標軸可能畫到一半：全部拿掉，在同一位置重建一格
+        for x in [x for x in fig.axes if x is not axs[1]]: x.remove()
+        axs[0] = ax = fig.add_subplot(spec); no_data(ax, "槓桿力道暫無資料")
 
     # 巨鯨 vs 散戶、Bitfinex 面板已拿掉（不再繪製、不再讀 Bitfinex 序列）
 
@@ -456,6 +522,7 @@ def main():
         ah = ahr999_series()
         if a.ahr_days > 0:
             ah = ah.iloc[-a.ahr_days:]
+        if ah.empty: raise ValueError("no valid ahr999 rows")
         x = mdates.date2num(ah.index.to_pydatetime())
         ax.set_yscale("log")
         ax.axhspan(1e-3, 0.45, color="#3a1a26", alpha=0.55, lw=0, zorder=1)
@@ -487,7 +554,10 @@ def main():
         ax.text(0, -0.22, "計算：Ahr999 公式 · 對數座標", transform=ax.transAxes, fontsize=8.5, color=TH["muted"], va="top")
         _cglegend(ax, [("200日成本", TH["white"]), ("BTC 價格", TH["price"]), ("Ahr999", TH["c"]), ("抄底線 0.45", TH["red"]), ("定投線 1.2", TH["green"])], fs=9.5)
     except Exception as e:
-        fails.append(f"ahr999: {e!r}"); head(ax, "Ahr999 指數（日線）", "計算失敗", "", "")
+        fails.append(f"ahr999: {e!r}"); print(f"AHR999_MISSING {type(e).__name__}: {e}", file=sys.stderr)
+        for k in [k for k in cur if k.startswith("ahr999")]: del cur[k]
+        for x in [x for x in fig.axes if x is not ax and x.bbox.bounds == ax.bbox.bounds]: x.remove()   # 畫到一半的右側價格軸
+        no_data(ax, "Ahr999 暫無資料"); head(ax, "Ahr999 指數（日線）", "", "", "")
 
     # still fetch funding into JSON for compat (not drawn as own cell — in stack)
     try:
@@ -512,16 +582,11 @@ def main():
     except Exception as e:
         fails.append(f"ls delta json: {e!r}")
 
-    for i, ax in enumerate(axs):
-        if i != 1:
-            ax.set_xlim(*xlim); ax.yaxis.set_major_locator(MaxNLocator(5))
-            ax.xaxis.set_major_locator(mdates.AutoDateLocator(tz=TZ, minticks=6, maxticks=12))
-            ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d", tz=TZ))
     nowt = datetime.now(TZ)
     # 標題區完全在 gridspec top=0.88 之上，與單元 head() 分離
     fig.text(0.07, 0.978, "BTC 持倉數據", fontsize=24, fontweight="bold", color=TH["title"], va="top")
     fig.text(0.93, 0.978, f"{nowt:%Y/%m/%d %H:%M} (UTC+8)", fontsize=14, color=TH["muted"], ha="right", va="top")
-    fig.text(0.07, 0.935, f"{a.tf} · {a.bars} 根（{a.bars*step/86400:g} 天）· BTC {kl.c.iloc[-1]/1000:.1f}K · 上＝槓桿四層（價→OI→CVD→費率）· 下＝Ahr999 · 非 fapi",
+    fig.text(0.07, 0.935, f"{a.tf} · {a.bars} 根（{a.bars*step/86400:g} 天）· {f'BTC {btc/1000:.1f}K · ' if btc else ''}上＝槓桿四層（價→OI→CVD→費率）· 下＝Ahr999 · 非 fapi",
              fontsize=12, color=TH["muted"], va="top")
 
     out = a.out or str(OUT_DIR / "positioning" / f"btc_positioning_overview_{nowt:%Y%m%d_%H%M%S}.png")
@@ -530,22 +595,19 @@ def main():
     Image.open(io.BytesIO(buf.getvalue())).convert("RGB").save(out, "PNG", optimize=True)
     print(os.path.abspath(out))
     if not bn.empty:
-        lb = bn.iloc[-1]
-        cur.update({"binance_多空差值_全部": lsdelta(float(lb.global_account)), "binance_多空差值_大戶持倉": lsdelta(float(lb.top_position)),
-                    "binance_多空差值_大戶帳戶": lsdelta(float(lb.top_account)), "binance_巨鯨散戶差": float(lb.top_position - lb.global_account),
-                    "binance_未平倉_usd": float(lb.oi_usd), "binance_主動買賣比": float(lb.taker_ratio),
-                    "binance_asof": datetime.fromtimestamp(BN_LAST, TZ).strftime("%Y-%m-%d %H:%M UTC+8")})
+        cur.update(binance_fields(bn, a.tf)); cur["binance_asof"] = datetime.fromtimestamp(BN_LAST, TZ).strftime("%Y-%m-%d %H:%M UTC+8")
     for k, v in STALE.items():
         fails.append(f"stale: {k} as of {v['asof']} (not shown as current)")
     cur["asof"], cur["stale"] = ASOF, STALE
     cur["leverage_meta"] = LEV_META
-    cur["btc"] = round(float(kl.c.iloc[-1]), 1); cur["fails"] = fails
-    print("POSGRID_JSON " + json.dumps({k: (round(v, 6) if isinstance(v, float) else v) for k, v in cur.items()}, ensure_ascii=False))
+    cur["btc"] = round(btc, 1) if btc else None; cur["fails"] = fails
+    cur = json_safe({k: (round(v, 6) if isinstance(v, float) else v) for k, v in cur.items()})   # 無效值一律 null，不輸出非標準的 NaN
+    print("POSGRID_JSON " + json.dumps(cur, ensure_ascii=False, allow_nan=False))
     try:
         now_path = os.path.join(ROOT, "out", "posgrid_now.json")
         os.makedirs(os.path.dirname(now_path), exist_ok=True)
         with open(now_path, "w", encoding="utf-8") as f:
-            json.dump({k: (round(v, 6) if isinstance(v, float) else v) for k, v in cur.items()}, f, ensure_ascii=False)
+            json.dump(cur, f, ensure_ascii=False, allow_nan=False)
     except Exception as e:
         print("posgrid_now write fail", e, file=sys.stderr)
 

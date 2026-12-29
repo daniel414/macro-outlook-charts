@@ -2,11 +2,13 @@
 Kraken OHLC (XBTUSD), Coinbase candles (BTC-USD). Kraken/Coinbase only support some
 granularities, so we fetch the closest finer one and resample."""
 import time
+from urllib.parse import urlsplit
 import pandas as pd
-from .common import http_session, log
+from .common import http_session, log, valid_num
 
 INTERVALS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
              "6h": 21600, "8h": 28800, "12h": 43200, "1d": 86400, "3d": 259200, "1w": 604800}
+DENIED = {}   # 這次執行被拒（地區限制／限流）的主機 -> HTTP 狀態碼；呼叫端用來避免再問同一主機
 WEEK_OFFSET = 4 * 86400   # epoch (Thu) -> Monday 00:00 UTC, matches Binance weekly candles
 
 
@@ -74,10 +76,12 @@ def get_klines(tf, start, end):
                      ("Kraken", lambda: _kraken(s, tf, start, end)),
                      ("Coinbase", lambda: _coinbase(s, tf, start, end))]:
         try:
-            rows = fn()
+            rows = [r for r in fn() if all(valid_num(x, True) for x in r[1:5])]   # OHLC 有缺值的那根不用
             if rows:
                 df = pd.DataFrame(rows, columns=["t", "o", "h", "l", "c", "v"]).drop_duplicates("t").set_index("t").sort_index()
                 return df, name
         except Exception as e:
+            rs = getattr(e, "response", None)
+            if rs is not None and rs.status_code in (403, 418, 429, 451): DENIED[urlsplit(rs.url).hostname] = rs.status_code
             log.warning("price source %s failed: %s", name, e)
     raise RuntimeError("all price sources failed")

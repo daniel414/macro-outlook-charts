@@ -186,11 +186,17 @@ def breakout_line():
     if e == "back_inside": return f"・盤整區 {rng} 突破後在 {md} 日線收盤又回到區間內，先前的突破可能是假突破"
     return ""
 
-def verify_btc(text_summary, text_fc, gone=()):
-    """gone：本次內部狀態確認為模型失敗而移除的預測段落（removed_sections），缺了不算錯，還在反而是錯。"""
+SUMMARY_SECS = ("大戶", "未平倉量", "資金費率", "Ahr999")
+BAD_VALUE = re.compile(r"(?<![A-Za-z0-9_@.#/])(?:nan|NaN|NAN|NaT|inf|(?:None|Infinity|null)(?! (?!BTC|USD)[A-Za-z]))(?:[BKMT]|%)?(?![A-Za-z0-9_])")
+
+def verify_btc(text_summary, text_fc, gone=(), gone_summary=()):
+    """gone：本次內部狀態確認為模型失敗而移除的預測段落（removed_sections），缺了不算錯，還在反而是錯。
+    gone_summary：本次內部狀態記錄為沒有任何有效數據而不發的摘要段落（removed_summary），同樣處理；沒有記錄卻缺段照舊報錯。"""
     probs = []
-    for sec in ("大戶", "未平倉量", "資金費率", "Ahr999"):
-        if f"【{sec}】" not in text_summary: probs.append(f"摘要缺【{sec}】")
+    for sec in SUMMARY_SECS:
+        here = f"【{sec}】" in text_summary
+        if not here and sec not in gone_summary: probs.append(f"摘要缺【{sec}】")
+        if here and sec in gone_summary: probs.append(f"【{sec}】這次沒有有效數據，摘要卻仍有這段")
     for sec in ("短線", "中期", "長期"):
         here = f"【{sec}】" in text_fc
         if not here and sec not in gone: probs.append(f"預測缺【{sec}】")
@@ -198,6 +204,8 @@ def verify_btc(text_summary, text_fc, gone=()):
     allt = text_summary + text_fc
     for b in ("OKX", "CryptoQuant", "Hyperliquid", "已移除", "現價來源", "台北時間"):
         if b in allt: probs.append(f"出現禁用字 {b}")
+    bad = sorted(set(BAD_VALUE.findall(allt)))
+    if bad: probs.append("出現無效值 " + "、".join(bad))
     if not re.search(r"\d{2}/\d{2} \d{2}:\d{2} \(UTC\+8\)", allt): probs.append("時間格式不是 MM/DD HH:MM (UTC+8)")
     return probs
 
@@ -218,6 +226,12 @@ def removed_sections(run_id):
     st = jl(os.path.join(ROOT, "out/publish/forecast_status.json")) or {}
     if not run_id or st.get("run_id") != run_id or st.get("result") != "partial": return ()
     return (("短線",) if st.get("short") == "missing" else ()) + (("中期", "長期") if st.get("midlong") == "missing" else ())
+
+def removed_summary(run_id):
+    """本次狀態檔記錄的、因為沒有任何有效數據而刻意不發的摘要段落；不是本次的狀態檔就回空的，缺段照樣算錯。"""
+    st = jl(os.path.join(ROOT, "out/publish/forecast_status.json")) or {}
+    if not run_id or st.get("run_id") != run_id: return ()
+    return tuple(s for s in SUMMARY_SECS if s in (st.get("summary_removed") or []))
 
 def verify_onchain(t):
     probs = []
@@ -284,8 +298,9 @@ def publish(job, d, scratch, text):
     if rc != 0: return rc
     probs, partial = [], ""
     if job == "btc":
-        partial, probs = forecast_state(run_id)
-        probs += verify_btc(rd(os.path.join(ROOT, "out/publish/summary_send.txt")), rd(os.path.join(ROOT, "out/publish/forecast_send.txt")), removed_sections(run_id))
+        partial, probs = forecast_state(run_id); gone_s = removed_summary(run_id)
+        if gone_s: partial = " ".join(filter(None, [partial, "summary_removed=" + ",".join(gone_s)]))
+        probs += verify_btc(rd(os.path.join(ROOT, "out/publish/summary_send.txt")), rd(os.path.join(ROOT, "out/publish/forecast_send.txt")), removed_sections(run_id), gone_s)
         if bl and bl not in rd(os.path.join(ROOT, "out/publish/summary_send.txt")): probs.append("盤整突破行沒有出現在發布摘要")
     elif job == "onchain":
         probs = verify_onchain(so)

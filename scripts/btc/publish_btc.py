@@ -6,7 +6,7 @@ Usage:
   publish_btc.py --dry-run       # build files, no upload
   MIDLONG_VOICE=0 publish_btc.py --dry-run   # 暫時關掉中長期口語（持久開關見 midlong_voice.json）
 Never pushes LINE messages; the Worker only replies."""
-import argparse, base64, glob, json, os, re, subprocess, sys, time
+import argparse, base64, glob, json, math, os, re, subprocess, sys, time
 from datetime import datetime
 import requests
 from PIL import Image
@@ -62,10 +62,53 @@ def prune_one(pre):
         if re.sub(r"(_preview)?\.jpg$", "", f["name"]) in old:
             d = requests.delete(API + f["path"], headers=H(), json={"message": "prune " + f["name"], "sha": f["sha"], "branch": "main"}, timeout=60)
             print("prune", f["name"], d.status_code, file=sys.stderr)
-def f1(v, d=1, sign=True): return "-" if v is None else (f"{v:+,.{d}f}" if sign else f"{v:,.{d}f}")
-def pct(v, d=1): return "-" if v is None else f1(v, d) + "%"
-def busd(v): return "-" if v is None else f"${v/1e9:,.2f}B"
+def ok_num(v, positive=False):
+    """有效數值轉 float；None、NaN、±inf、無法轉換（positive 時連同 <= 0）回 None。資金費率與多空差值的 0、負數有效。"""
+    try: x = float(v)
+    except (TypeError, ValueError, OverflowError): return None
+    return x if math.isfinite(x) and (x > 0 or not positive) else None
+def f1(v, d=1, sign=True): return "-" if ok_num(v) is None else (f"{v:+,.{d}f}" if sign else f"{v:,.{d}f}")
+def pct(v, d=1): return "-" if ok_num(v) is None else f1(v, d) + "%"
+def busd(v): return "-" if ok_num(v) is None else f"${v/1e9:,.2f}B"
 DIV = "──────────"
+# 公開文字的最後一層防護：只認獨立的無效值字樣（可帶 $、正負號與單位），finance／financial 這類單字與「None of …」這類英文句子不受影響
+BAD_VALUE = re.compile(r"(?<![A-Za-z0-9_@.#/\-])[+\-−]?\$?[+\-−]?(?:nan|NaN|NAN|NaT|inf|(?:None|Infinity|null)(?! (?!BTC|USD)[A-Za-z]))(?:[BKMT]|%| ?(?:BTC|USDT?))?(?![A-Za-z0-9_])")
+ITEM_LABEL = re.compile(r"^(?:[・•\-] ?)?(?:[^：｜。，\d]{1,12}：|(?:[^\s：｜]+ )?每 \d+h：)?")
+SECTION_TITLE = re.compile(r"^【[^】\n]+】(?:[（(][^\n]*)?$")
+def _clean_line(ln):
+    """一行裡拿掉含無效值的項目；沒有剩餘內容回 None。順序：括號附註 → ｜分隔的項目 → 句子。"""
+    ln = re.sub(r"[ \t]*[（(][^（）()\n]*[）)]", lambda m: "" if BAD_VALUE.search(m.group(0)) else m.group(0), ln)
+    if not BAD_VALUE.search(ln): return ln
+    label = ITEM_LABEL.match(ln).group(0); keep = []; items = ln[len(label):].split("｜")
+    if BAD_VALUE.search(items[0]) and any("：" in x for x in items[1:]): label = re.match(r"(?:[・•\-] ?)?", ln).group(0)   # 「方向：nan｜失效：…」：標籤只屬於被拿掉的第一項
+    for it in items:
+        if BAD_VALUE.search(it): it = "".join(x for x in re.split(r"(?<=。)", it) if x.strip() and not BAD_VALUE.search(x))
+        if it.strip(): keep.append(it)
+    return label + "｜".join(keep) if keep else None
+def clean_public(text):
+    """移除公開文字裡的無效值項目，再收掉因此變空的段落、空標籤與孤兒註記。沒有無效值時原文一字不動。"""
+    if not text or not BAD_VALUE.search(text): return text
+    out, dropped = [], None
+    for ln in text.split("\n"):
+        if ln in (NOTE_POS, NOTE_ACC, NOTE_BN) and dropped: continue   # 上一行（數據）已拿掉，說明跟著拿掉
+        new = _clean_line(ln) if BAD_VALUE.search(ln) else ln
+        dropped = new is None
+        if dropped: print("PUBLIC_CLEANED", ln[:200], file=sys.stderr)
+        else:
+            if new != ln: print("PUBLIC_CLEANED", ln[:200], "->", new[:200], file=sys.stderr)
+            out.append(new)
+    return drop_empty_sections("\n".join(out)) + ("\n" if text.endswith("\n") else "")
+def drop_empty_sections(text):
+    """拿掉只剩標題（或只剩「・定義：」）的段落，連同它的分隔線與空行。"""
+    L, out, i = text.split("\n"), [], 0
+    while i < len(L):
+        if not SECTION_TITLE.match(L[i]): out.append(L[i]); i += 1; continue
+        k = i + 1
+        while k < len(L) and L[k] != DIV and not SECTION_TITLE.match(L[k]): k += 1
+        if any(x.strip() and not x.startswith("・定義：") for x in L[i + 1:k]): out += L[i:k]
+        elif out and out[-1] == DIV: out.pop()
+        i = k
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).rstrip()
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u20E3]")
 def bdate(s):
     m = re.match(r"\d{4}-(\d\d)-(\d\d) (\d\d:\d\d)", s or "")
@@ -74,7 +117,7 @@ CHANGE_FILE = os.path.join(HERE, "out/change_text.txt")
 def change_text():
     try:
         if time.time() - os.path.getmtime(CHANGE_FILE) > 3 * 3600: return ""  # stale: skip
-        return EMOJI.sub("", open(CHANGE_FILE).read()).strip()
+        return clean_public(EMOJI.sub("", open(CHANGE_FILE).read()).strip())
     except Exception:
         return ""
 LEAD_FILE = os.path.join(HERE, "out/lead_text.txt")
@@ -84,17 +127,18 @@ def apply_chainlink(text, ref=None):
     else keep the existing (exchange kline) price. Source label stays in log/json only, not in user-facing text."""
     L = text.splitlines()
     m = re.search(r"｜BTC ([\d,]+(?:\.\d+)?)", L[1]) if len(L) > 1 else None
-    if not m: return text
-    old = m.group(1); ref = ref or float(old.replace(",", ""))
+    if not m and not (len(L) > 1 and L[1].endswith("(UTC+8)")): return text
+    old = m.group(1) if m else ""; ref = ok_num(ref, True) or (float(old.replace(",", "")) if m else None)   # 標題沒有現價＝K 線來源全失敗，直接用 Chainlink
     try:
-        r = subprocess.run([sys.executable, os.path.join(HERE, "chainlink_price.py"), str(ref)], cwd=HERE, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "chainlink_price.py")] + ([str(ref)] if ref else []), cwd=HERE, capture_output=True, text=True, timeout=60)
         c = json.loads(r.stdout.strip().splitlines()[-1])
     except Exception as e:
         c = {"ok": False, "reason": f"chainlink script failed: {type(e).__name__}"}
     PRICE.update(check=c, ref=ref)
-    if c.get("ok"):
+    if c.get("ok") and ok_num(c.get("price"), True):
         new = f"{c['price']:,.0f}"; PRICE.update(old=old, new=new, source="Chainlink")
-        text = text.replace(old, new)
+        if old: text = text.replace(old, new)
+        else: L[1] += "｜BTC " + new; text = "\n".join(L)
     else:
         PRICE.update(source="交易所 K 線（Chainlink 未通過檢查）")
     print("PRICE_SOURCE", json.dumps({k: v for k, v in PRICE.items()}, ensure_ascii=False), file=sys.stderr)
@@ -208,7 +252,7 @@ def kol_text_slim(m):
     try:   # fresh positioning snapshot (< 2h) first
         pf = os.path.join(HERE, "out/posgrid_now.json")
         if time.time() - os.path.getmtime(pf) < 7200:
-            b = json.load(open(pf)).get("btc")
+            b = ok_num(json.load(open(pf)).get("btc"), True)
             if b: px = f"｜BTC {b:,.0f}"
     except Exception:
         px = ""
@@ -216,7 +260,7 @@ def kol_text_slim(m):
         try:
             r = subprocess.run([sys.executable, os.path.join(HERE, "chainlink_price.py")], cwd=HERE, capture_output=True, text=True, timeout=60)
             c = json.loads(r.stdout.strip().splitlines()[-1])
-            if c.get("ok") and c.get("price"): px = f"｜BTC {c['price']:,.0f}"
+            if c.get("ok") and ok_num(c.get("price"), True): px = f"｜BTC {c['price']:,.0f}"
             else: print("kol price skipped:", c.get("reason"), file=sys.stderr)
         except Exception as e:
             print("kol price skipped:", type(e).__name__, file=sys.stderr)
@@ -267,7 +311,7 @@ def kol_text():
     try:
         pf = os.path.join(HERE, "out/posgrid_now.json")
         if time.time() - os.path.getmtime(pf) < 7200:
-            b = json.load(open(pf)).get("btc")
+            b = ok_num(json.load(open(pf)).get("btc"), True)
             if b: px = f"｜BTC {b:,.0f}"
     except Exception:
         px = ""
@@ -315,8 +359,8 @@ def _drop_section(text, title_pat):
     return re.sub(r"\n*" + re.escape(DIV) + r"\n" + title_pat + r".*?(?=\n\n" + re.escape(DIV) + r"\n|\Z)", "", text, flags=re.S).rstrip()
 
 def report_when_line(when, px):
-    """2026.11.17 07:31 (UTC+8)｜BTC 65,197（2026-12-09 起時區一律寫 (UTC+8)）。"""
-    return f"{when.strftime('%Y.%m.%d %H:%M')} (UTC+8)｜{px}"
+    """2026.11.17 07:31 (UTC+8)｜BTC 65,197（2026-12-09 起時區一律寫 (UTC+8)）。px 空＝沒有有效現價，只寫時間。"""
+    return f"{when.strftime('%Y.%m.%d %H:%M')} (UTC+8)" + (f"｜{px}" if px else "")
 
 def sync_forecast_header(fc, text):
     """Copy the summary time/price line onto the forecast header.
@@ -329,9 +373,20 @@ def sync_forecast_header(fc, text):
         return "\n".join(Lfc)
     return fc
 
+OI_KEYS = (("Binance", "binance_未平倉_usd"), ("Gate", "未平倉_gate_usd"), ("OKX", "未平倉_okx_usd"))
+FUND_KEYS = (("OKX", "資金費率_okx_8h_pct"), ("Gate", "資金費率_gate_pct"))
+WHALE_EMPTY = []   # 本次【大戶】沒有任何有效數據而移除時，add_rvw 記在這裡
+def summary_gaps(j):
+    """這次的數據裡，哪些摘要段落完全沒有有效值（所以刻意不發）。只供內部狀態。"""
+    if not j: return list(WHALE_EMPTY)   # 沒有這次的數據（只給 --text／--image），無從判斷
+    no_okx = summary_opts().get("omit_okx")
+    has = lambda keys, pos: any(ok_num(j.get(k), pos) is not None for n, k in keys if not (no_okx and n == "OKX"))
+    return (list(WHALE_EMPTY) + ([] if has(OI_KEYS, True) else ["未平倉量"]) + ([] if has(FUND_KEYS, False) else ["資金費率"])
+            + ([] if ok_num(j.get("ahr999"), True) is not None else ["Ahr999"]))
+def summary_titles(text): return [s for s in ("大戶", "未平倉量", "資金費率", "Ahr999") if f"【{s}】" in (text or "")]
 def summary(j, when):
     g = j.get
-    px = f"BTC {g('btc'):,.0f}" if g("btc") else "BTC -"
+    px = f"BTC {g('btc'):,.0f}" if ok_num(g("btc"), True) else ""
     def sec(*lines): return ["", DIV, *lines]
     L = ["BTC 持倉數據", report_when_line(when, px)]
     # Lead sections, in order: 1 分析師觀點, 2 持倉變化; then the positioning sections.
@@ -343,31 +398,33 @@ def summary(j, when):
              "・大戶帳戶：",
              "・定義：Binance 保證金前 20%；Gate/Bitget 未公開。" if summary_opts().get("omit_okx")
              else "・定義：Binance 保證金前 20%；OKX 持倉前 5%；Gate/Bitget 未公開。")
+    # 各段只列有效值；整段沒有有效值就不發（標題、內容、分隔線都不放），原因由 summary_gaps 記進內部狀態
     def oi(name, k):
         c = g(k.replace("_usd", "_24h_pct"))
-        return f"{name} {busd(g(k))}" + (f" ({pct(c)} 24h)" if c is not None else "")
-    oi_parts = []
-    if g("binance_未平倉_usd") is not None: oi_parts.append(oi("Binance", "binance_未平倉_usd"))
+        return f"{name} {busd(g(k))}" + (f" ({pct(c)} 24h)" if ok_num(c) is not None else "")
+    def rate(name, k): return f"{name} {pct(g(k), 4)}"
     no_okx = summary_opts().get("omit_okx")
-    oi_parts += [oi("Gate", "未平倉_gate_usd")] + ([] if no_okx else [oi("OKX", "未平倉_okx_usd")])
-    L += sec("【未平倉量】", "・" + "｜".join(oi_parts))
+    oi_parts = [oi(n, k) for n, k in OI_KEYS if ok_num(g(k), True) is not None and not (no_okx and n == "OKX")]
+    if oi_parts: L += sec("【未平倉量】", "・" + "｜".join(oi_parts))
     if no_okx:
-        if g("資金費率_gate_pct") is not None:
+        if ok_num(g("資金費率_gate_pct")) is not None:
             L += sec("【資金費率】", f"・Gate 每 8h {pct(g('資金費率_gate_pct'),4)}")
     else:
-        L += sec("【資金費率】",
-                 f"・每 8h：OKX {pct(g('資金費率_okx_8h_pct'),4)}｜Gate {pct(g('資金費率_gate_pct'),4)}")
+        fr = [rate(n, k) for n, k in FUND_KEYS if ok_num(g(k)) is not None]
+        if fr: L += sec("【資金費率】", "・每 8h：" + "｜".join(fr))
     opt = summary_opts()
     if not opt.get("omit_bitfinex"):
-        L += sec("【Bitfinex 槓桿】",
-                 f"・{pct(g('多空差值_bitfinex_pct'),2)}｜多 {g('bitfinex_多_btc') or 0:,.0f}／空 {g('bitfinex_空_btc') or 0:,.0f} BTC")
-    ah = g('ahr999')
-    zone = "" if ah is None else ("｜抄底區（<0.45）" if ah < 0.45 else "｜定投區（0.45–1.2）" if ah <= 1.2 else "｜高於定投線（>1.2）")
-    L += sec("【Ahr999】", f"・{f1(ah,2,False)}{zone}")
-    if g("binance_多空差值_大戶持倉") is not None and not summary_opts().get("omit_binance_block"):
-        L += sec("【Binance】",
-                 f"・全部 {pct(g('binance_多空差值_全部'))}｜大戶持倉 {pct(g('binance_多空差值_大戶持倉'))}",
-                 f"・巨鯨vs散戶 {f1(g('binance_巨鯨散戶差'),2)}")
+        bl, bs = ok_num(g("bitfinex_多_btc"), True), ok_num(g("bitfinex_空_btc"), True)
+        bf = ([pct(g("多空差值_bitfinex_pct"), 2)] if ok_num(g("多空差值_bitfinex_pct")) is not None else []) + ([f"多 {bl:,.0f}／空 {bs:,.0f} BTC"] if bl and bs else [])
+        if bf: L += sec("【Bitfinex 槓桿】", "・" + "｜".join(bf))
+    ah = ok_num(g('ahr999'), True)
+    if ah is not None:
+        zone = "｜抄底區（<0.45）" if ah < 0.45 else "｜定投區（0.45–1.2）" if ah <= 1.2 else "｜高於定投線（>1.2）"
+        L += sec("【Ahr999】", f"・{f1(ah,2,False)}{zone}")
+    if not summary_opts().get("omit_binance_block"):
+        bn = [f"{n} {pct(g(k))}" for n, k in (("全部", "binance_多空差值_全部"), ("大戶持倉", "binance_多空差值_大戶持倉")) if ok_num(g(k)) is not None]
+        rows = (["・" + "｜".join(bn)] if bn else []) + ([f"・巨鯨vs散戶 {f1(g('binance_巨鯨散戶差'),2)}"] if ok_num(g("binance_巨鯨散戶差")) is not None else [])
+        if rows: L += sec("【Binance】", *rows)
     t = EMOJI.sub("", "\n".join(L))[:4900]
     assert not EMOJI.search(t)
     return t
@@ -733,7 +790,8 @@ def strip_model(text):
     return re.sub(MODEL_RE, "", text, flags=re.S).rstrip()
 FORECAST_STATUS_FILE = os.path.join(HERE, "out/publish/forecast_status.json")
 # 本次預測各段的內部狀態（不進公開文字）：ok＝模型本次產出；missing＝模型失敗，該段已移除；midlong=off＝MIDLONG_VOICE 刻意關閉。run_id 由 packs/runner.py 以環境變數傳入，用來確認狀態檔是同一次執行寫的
-FORECAST_STATUS = {"fengge": "missing", "fengge_error": "", "spot_kline": {}, "short": "missing", "midlong": "missing"}
+# summary_removed＝這次沒有任何有效數據而刻意不發的摘要段落（預期的降級）；packs/runner.py 與 sched/quality_mech.py 只認這裡有記錄的缺段
+FORECAST_STATUS = {"fengge": "missing", "fengge_error": "", "spot_kline": {}, "short": "missing", "midlong": "missing", "summary_removed": []}
 def write_forecast_status(stamp, dry, fc):
     st = dict(FORECAST_STATUS, run_id=os.environ.get("BTC_PUBLISH_RUN_ID", ""), stamp=stamp, dry_run=bool(dry),
               written_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), short_error=SHORT_RUN["reason"], midlong_error=MIDLONG_RUN["reason"],
@@ -753,11 +811,12 @@ def partial_msgs(st):
     if st.get("midlong") == "missing": out.append("預測部分缺漏：中長期模型失敗，這次沒有發布【中期】【長期】段")
     if st.get("fengge") == "missing": out.append("預測部分缺漏：fengge 交易模型沒有產出" if out else PARTIAL_MSG)
     return out
+def removed_msgs(st): return [f"摘要部分缺漏：這次沒有任何有效數據，沒有發布【{s}】段" for s in st.get("summary_removed") or []]
 def alert_partial(st, dry, alerts_path=None, flag_path=None):
     """部分缺漏寫進 state/mech_alerts.json（沿用 sched/mech_jobs.py add_alert）；dry-run 只印 stderr。任何失敗都不擋發布。"""
-    if st.get("result") != "partial": return
-    detail = {k: st.get(k) for k in ("stamp", "fengge", "fengge_error", "short", "short_error", "midlong", "midlong_error")}
-    msgs = partial_msgs(st)
+    msgs = (partial_msgs(st) if st.get("result") == "partial" else []) + removed_msgs(st)
+    if not msgs: return
+    detail = {k: st.get(k) for k in ("stamp", "fengge", "fengge_error", "short", "short_error", "midlong", "midlong_error", "summary_removed")}
     if dry:
         for msg in msgs: print("ALERT_DRY_RUN [btc_forecast]", msg, json.dumps(detail, ensure_ascii=False), file=sys.stderr)
         return
@@ -796,8 +855,8 @@ def build_forecast(text, price=None, when=None):
     try:
         m = re.search(r"｜BTC ([\d,]+(?:\.\d+)?)", "\n".join(text.splitlines()[:3]))
         fengge = run_fengge_forecast(m.group(1).replace(",", "") if m else None)
-        px = m.group(1) if m else f"{price:,.0f}" if price is not None else "-"
-        head = "\n".join(fengge.splitlines()[:2]) if fengge else "BTC 走勢預測\n" + report_when_line(when or datetime.now(), "BTC " + px)
+        px = m.group(1) if m else f"{price:,.0f}" if ok_num(price, True) else ""
+        head = "\n".join(fengge.splitlines()[:2]) if fengge else "BTC 走勢預測\n" + report_when_line(when or datetime.now(), "BTC " + px if px else "")
         ts = re.search(r"\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}", text)
         if ts: head = re.sub(r"\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}", ts.group(0), head, count=1)
         secs = []
@@ -871,6 +930,7 @@ def add_binance(text):
         return _drop_section(text, r"【Binance[^\n]*】")
     r = bn_latest()
     if not r: return text
+    if any(ok_num(x) is None for x in r[1:3]): return text
     d = lambda x: (x - 1) / (x + 1) * 100
     blk = [bn_header(r), f"・全部 {pct(d(r[1]))}｜大戶持倉 {pct(d(r[2]))}", f"・巨鯨vs散戶 {f1(r[2] - r[1], 2)}"]
     t = re.sub(r"\n*" + re.escape(DIV) + r"\n【Binance[^\n]*】.*?(?=\n\n" + re.escape(DIV) + r"\n|\Z)", "", text, flags=re.S).rstrip()
@@ -910,7 +970,25 @@ def add_longshort(text):
 RVW_KEYS = ("・全體帳戶：", "・OKX 全體", "・全體：", "・大戶持倉：", "・大戶帳戶：", "・巨鯨散戶差")
 def add_rvw(text):
     """Rewrite the data bullets inside 【散戶 vs 大戶】 with every exchange in positioning2.db (ls_section.py --rvw, run as a script),
-    same OI order as 【多空比】. Prose lines (散戶：/大戶：/解讀：) are kept. On any failure the text is returned unchanged."""
+    same OI order as 【多空比】. Prose lines (散戶：/大戶：/解讀：) are kept. On any failure only empty labels are dropped (fill_whale)."""
+    return fill_whale(_add_rvw(text))
+def fill_whale(text):
+    """【大戶】收尾：沒有數據的「・大戶持倉：」「・大戶帳戶：」空標籤整行拿掉；兩行都沒有就整段不發並記進 WHALE_EMPTY；定義只留仍有列出的交易所。"""
+    m = re.search(r"\n\n" + re.escape(DIV) + r"\n【大戶】\n(.*?)(?=\n\n" + re.escape(DIV) + r"\n|\Z)", text, re.S)
+    if not m: return text
+    empty = ("・大戶持倉：", "・大戶帳戶："); src = m.group(1).split("\n")
+    L = [ln for i, ln in enumerate(src) if ln.strip() not in empty and not (ln in (NOTE_POS, NOTE_ACC) and i and src[i - 1].strip() in empty)]
+    data = "\n".join(ln for ln in L if ln.startswith(("・大戶持倉：", "・大戶帳戶：")))
+    if not data:
+        if [ln for ln in L if ln.strip() and not ln.startswith("・定義：")]: return text   # 外部稿的散文段落，不動
+        WHALE_EMPTY[:] = ["大戶"]
+        return text[:m.start()] + text[m.end():]
+    std = summary_opts().get("omit_okx") and "・定義：Binance 保證金前 20%；Gate/Bitget 未公開。" in L
+    if std:
+        und = "/".join(n for n in ("Gate", "Bitget") if n + " " in data)
+        L[L.index("・定義：Binance 保證金前 20%；Gate/Bitget 未公開。")] = "・定義：" + "；".join((["Binance 保證金前 20%"] if "Binance" in data else []) + ([und + " 未公開"] if und else [])) + "。"
+    return text[:m.start(1)] + "\n".join(L) + text[m.end(1):]
+def _add_rvw(text):
     try:
         out = subprocess.run([sys.executable, os.path.join(HERE, "ls_section.py"), "--rvw"], cwd=HERE, capture_output=True, text=True, timeout=45).stdout.strip()
         new = {}
@@ -918,7 +996,7 @@ def add_rvw(text):
             keys = ("・大戶持倉：", "・大戶帳戶：") if summary_opts().get("omit_retail") else ("・全體帳戶：", "・大戶持倉：", "・大戶帳戶：", "・巨鯨散戶差：")
             for k in keys:
                 if ln.startswith(k): new[k] = ln
-        if not new: return text
+        if not new: WHALE_EMPTY[:] = ["大戶"]; return text
         L = text.splitlines(); inblk = False; res = []
         for ln in L:
             if ln.startswith("【"): inblk = ln.startswith("【散戶 vs 大戶】") or ln.startswith("【大戶】")
@@ -950,7 +1028,9 @@ def main():
     j = {}
     if a.json: j = json.load(open(a.json))
     if not a.image and not a.json:
-        out = subprocess.run([os.path.join(HERE, ".venv/bin/python"), os.path.join(HERE, "positioning_grid.py")], cwd=HERE, capture_output=True, text=True, timeout=600).stdout
+        pr = subprocess.run([os.path.join(HERE, ".venv/bin/python"), os.path.join(HERE, "positioning_grid.py")], cwd=HERE, capture_output=True, text=True, timeout=600)
+        out = pr.stdout
+        if pr.stderr: print(pr.stderr.rstrip(), file=sys.stderr)   # 哪個來源、哪一格失敗只寫 stderr
         for line in out.splitlines():
             if line.startswith("POSGRID_JSON "): j = json.loads(line[13:])
             elif line.strip().endswith(".png"): a.image = line.strip()
@@ -974,8 +1054,7 @@ def main():
             spot = None
     if spot is None and _pm:
         spot = float(_pm.group(1).replace(",", ""))
-    if spot is None and j.get("btc") is not None:
-        spot = float(j.get("btc"))
+    if spot is None: spot = ok_num(j.get("btc"), True)
     run_short_model(price=spot, when=when)
     lv = fetch_levels(spot, when=when, reuse=True)
     if lv: print("LEVELS", json.dumps({k: lv[k] for k in ("bias","targets","inv","nxt","forecast_invalid","support_pressure") if k in lv}, ensure_ascii=False), file=sys.stderr)
@@ -986,7 +1065,18 @@ def main():
     if fc:
         fc = strip_price_source(sync_forecast_header(fc, text))
     if fc: text = strip_model(text)
-    lead = align_levels(lead_text(), lv)
+    # 最後一層防護：dry-run 與正式發布同一條路。因此變空而移除的段落也記進內部狀態
+    had, had_fc = summary_titles(text), [s for s in ("短線", "中期", "長期") if f"【{s}】" in (fc or "")]
+    text, fc = clean_public(text), clean_public(fc)
+    now_t = summary_titles(text)
+    FORECAST_STATUS["summary_removed"] = [s for s in ("大戶", "未平倉量", "資金費率", "Ahr999") if s not in now_t and (s in had or s in summary_gaps(j))]
+    cut = [s for s in had_fc if f"【{s}】" not in fc]
+    if "短線" in cut: FORECAST_STATUS["short"] = "missing"; _short_fail("輸出只有無效值，已移除")
+    if {"中期", "長期"} & set(cut):   # 內部狀態把中長期當一個單位：缺一段就兩段都不發
+        FORECAST_STATUS["midlong"] = "missing"; _midlong_fail("輸出只有無效值，已移除")
+        fc = re.sub(r"\n*【(?:中期|長期)】.*?(?=\n\n【|\Z)", "", fc.rstrip(), flags=re.S) + "\n"
+    if had_fc and not any(f"【{s}】" in fc for s in had_fc): fc = ""
+    lead = clean_public(align_levels(lead_text(), lv))
     stamp = when.strftime("%Y%m%d_%H%M")
     os.makedirs(os.path.join(HERE, "out/publish"), exist_ok=True)
     big = os.path.join(HERE, f"out/publish/btc_positioning_{stamp}.jpg"); pre = big[:-4] + "_preview.jpg"

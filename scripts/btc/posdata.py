@@ -13,7 +13,7 @@ Hyperliquid collection stopped 2026-10-20 (Daniel); its old rows (src=hyperliqui
 ts = bucket start, unix seconds UTC.
 """
 import os
-import argparse, json, sqlite3, sys, time, urllib.request
+import argparse, json, math, sqlite3, sys, time, urllib.error, urllib.request
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data" / "positioning2.db"
@@ -28,9 +28,16 @@ def get(url, data=None, tries=4):
             req = urllib.request.Request(url, data=data, headers=UA)
             return json.load(urllib.request.urlopen(req, timeout=30))
         except Exception as e:
-            if i == tries - 1:
+            if i == tries - 1 or (isinstance(e, urllib.error.HTTPError) and e.code in (403, 418, 429, 451)):   # 被拒就不重試
                 raise
             time.sleep(2 + 3 * i)
+
+
+def val(v, positive=False):
+    """有效數值轉 float，否則 None（NaN／inf 不入庫；未平倉量等 positive 欄位 <= 0 也視為缺值）。"""
+    try: x = float(v)
+    except (TypeError, ValueError): return None
+    return x if math.isfinite(x) and (x > 0 or not positive) else None
 
 
 def db():
@@ -41,6 +48,7 @@ def db():
 
 
 def put(con, rows):
+    rows = [r for r in rows if val(r[4], r[1] in ("oi_usd", "oi_btc", "close")) is not None]   # 無效值不寫入，也不蓋掉既有的有效值
     con.executemany("INSERT OR REPLACE INTO series VALUES (?,?,?,?,?)", rows); con.commit()
 
 
@@ -203,7 +211,8 @@ def binance_www(con, backfill=False):
             for r in d:
                 x = rec.setdefault(int(r["timestamp"]) // 1000, {})
                 for c, k in cols:
-                    if r.get(k) not in (None, ""): x[c] = float(r[k])
+                    v = val(r.get(k), c.startswith("oi_"))
+                    if v is not None: x[c] = v
             if len(d) < 500:
                 break
             end = min(int(r["timestamp"]) for r in d) - 1; time.sleep(0.3)
@@ -231,7 +240,7 @@ def binance(con, since="2024-01-01"):
         for r in csv.DictReader(io.TextIOWrapper(z.open(z.namelist()[0]))):
             try:
                 ts = int(dt.datetime.fromisoformat(r["create_time"]).replace(tzinfo=dt.timezone.utc).timestamp())
-                rows.append((ts, *[float(r[c]) if r.get(c) not in (None, "") else None for c in BCOLS]))
+                rows.append((ts, *[val(r.get(c), "open_interest" in c) for c in BCOLS]))
             except (KeyError, ValueError):
                 continue
         n += bn_put(con, rows, "vision")

@@ -19,6 +19,13 @@ def model_gone(stderr, missing):
     if st.get("result") != "partial": return []
     return [s for s in missing if st.get("short" if s == "短線" else "midlong") == "missing"]
 
+def summary_gone(stderr, missing):
+    """missing 裡面，被這次 publish 的 FORECAST_STATUS 記錄為「沒有任何有效數據所以不發」的摘要段落。沒有記錄的不算。"""
+    m = re.findall(r"^FORECAST_STATUS (\{.*\})$", stderr or "", re.M)
+    try: st = json.loads(m[-1]) if m else {}
+    except ValueError: st = {}
+    return [s for s in missing if s in (st.get("summary_removed") or [])]
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--out", default=""); ap.add_argument("--no-dryrun", action="store_true")
     a = ap.parse_args()
@@ -121,7 +128,10 @@ def main():
             if r.returncode != 0: P(f"publish dry-run rc={r.returncode}")
             missing = [s for s in ("短線", "中期", "長期") if s not in fs]
             gone = model_gone(r.stderr, missing); dr["model_failed_sections"] = gone
-            if len(ss) < 4 or set(missing) - set(gone): P(f"dry-run 段落缺漏 {ss} {fs}")
+            smiss = [s for s in ("大戶", "未平倉量", "資金費率", "Ahr999") if s not in ss]
+            sgone = summary_gone(r.stderr, smiss); dr["summary_removed_sections"] = sgone
+            if set(smiss) - set(sgone) or set(missing) - set(gone): P(f"dry-run 段落缺漏 {ss} {fs}")
+            if sgone: P("dry-run 沒有有效數據，這些摘要段落沒有發布：" + "、".join(sgone))
             if gone: P("dry-run 模型失敗，這些段落沒有發布：" + "、".join(gone))
             if dr["removed_sections_present"] or dr["price_source_text_present"]: P("dry-run 出現已移除段落或現價來源")
             if dr["taipei_time_text"]: P("輸出出現「台北時間」")

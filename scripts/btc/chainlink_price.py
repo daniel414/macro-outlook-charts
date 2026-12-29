@@ -1,6 +1,6 @@
 """Chainlink BTC/USD (Ethereum mainnet aggregator) via free public RPCs. Daniel 2026-10-27 via Manager.
 check(ref) -> dict(ok, price, updated_at, age_s, rpc, diff_pct, reason). Never raises."""
-import json, sys, time, urllib.request
+import json, math, sys, time, urllib.request
 AGG = "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c"
 RPCS = ["https://ethereum-rpc.publicnode.com", "https://eth.llamarpc.com", "https://cloudflare-eth.com"]
 MAX_AGE = 2 * 3600; MAX_DIFF = 0.5
@@ -24,6 +24,7 @@ def fetch():
 def check(ref=None):
     try: d = fetch()
     except Exception as e: return {"ok": False, "reason": str(e)}
+    if ref is not None and not (math.isfinite(ref) and ref > 0): ref = None   # NaN 參考價會讓差距檢查永遠通過，也會輸出非標準 JSON
     d["age_s"] = int(time.time() - d["updated_at"])
     d["diff_pct"] = abs(d["price"] / ref - 1) * 100 if ref else None
     if d["price"] <= 0: d.update(ok=False, reason="non-positive answer")

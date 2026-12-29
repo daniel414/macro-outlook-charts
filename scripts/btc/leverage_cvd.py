@@ -13,6 +13,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
@@ -67,10 +68,45 @@ def _lic(key, env):
     return False
 NO_OKX = _lic("omit_okx", "BTC_OMIT_OKX")
 
+DENY_CODES = (403, 418, 429, 451)   # 地區限制／限流：同一次執行不再向同一主機請求
+_DENIED: dict[str, int] = {}
+
+
+def note_denied(host: str, code: int) -> None:
+    """記下被拒的主機；Binance 現貨兩站同時通知 spot_klines，免得同一程序再問一次。"""
+    if code not in DENY_CODES:
+        return
+    _DENIED[host] = code
+    for src, base in SK.BINANCE.items():
+        if base.endswith("//" + host):
+            SK._DEAD.setdefault(src, f"HTTP {code}")
+
+
 def _get(url: str, timeout: int = 25) -> Any:
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if host in _DENIED:
+        raise RuntimeError(f"HTTP {_DENIED[host]}（本次已被拒，不重試）")
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        note_denied(host, e.code)
+        raise
+
+
+def valid(v: Any, positive: bool = False) -> Optional[float]:
+    """有效數值轉 float；None、NaN、±inf、無法轉換（positive 時連同 <= 0）回 None。0 與負數預設有效。"""
+    try:
+        x = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return x if np.isfinite(x) and (x > 0 or not positive) else None
+
+
+def warn(what: str, err: Any) -> None:
+    """來源或單格失敗只寫 stderr，不進圖。"""
+    print(f"LEVERAGE_MISSING {what}: {f'{type(err).__name__}: {err}' if isinstance(err, Exception) else err}", file=sys.stderr)
 
 
 def _try_get(url: str, timeout: int = 25) -> tuple[Optional[Any], Optional[str]]:
@@ -160,7 +196,7 @@ def fetch_okx_perp_candles(hours: int = 250) -> tuple[list[dict], dict]:
 def fetch_bn_spot_ohlc(hours: int = 250) -> tuple[list[dict], dict]:
     """現貨 1H 完整 OHLC：Binance 優先，失敗換 spot_klines 的備援來源；保留未收完的最後一根。"""
     bars, src = SK.recent("1h", hours)
-    candles = [{"ts": b[0] / 1000, "o": b[1], "h": b[2], "l": b[3], "c": b[4]} for b in bars]
+    candles = [{"ts": b[0] / 1000, "o": b[1], "h": b[2], "l": b[3], "c": b[4]} for b in bars if all(valid(x, True) for x in b[1:5])]
     meta = {
         "source": f"spot klines 1h: {src}（完整 OHLC）",
         "spot_source": src,
@@ -267,8 +303,10 @@ def fetch_bitget_futures_cvd(hours: int = 240, price_by_ts: Optional[dict] = Non
     rows = []
     for r in d.get("data") or []:
         ts = int(r["ts"]) // 1000
-        buy, sell = float(r["buyVolume"]), float(r["sellVolume"])
-        px = (price_by_ts or {}).get(ts) or (price_by_ts or {}).get(ts - ts % 3600) or 0.0
+        buy, sell = valid(r.get("buyVolume")), valid(r.get("sellVolume"))
+        px = (price_by_ts or {}).get(ts) or (price_by_ts or {}).get(ts - ts % 3600)
+        if buy is None or sell is None or not px:
+            continue   # 沒有價格就不能換算成 USDT；略過，不以 0 代替
         rows.append({"ts": ts, "delta": (buy - sell) * px})
     rows.sort(key=lambda x: x["ts"])
     rows = rows[-hours:]
@@ -332,7 +370,8 @@ def fetch_bybit_futures_cvd(hours: int = 240) -> tuple[list[dict], dict]:
 
 
 def merge_delta_series(parts: list[tuple[str, list[dict], dict]]) -> tuple[list[dict], dict]:
-    """同小時 delta 相加 → 單線合計。"""
+    """同小時 delta 相加 → 單線合計。無效值（NaN／inf）先剔除，免得累計整條變成 NaN。"""
+    parts = [(name, [r for r in rows if valid(r.get("delta")) is not None], meta) for name, rows, meta in parts]
     maps = {name: {int(r["ts"]): r["delta"] for r in rows} for name, rows, _ in parts if rows}
     metas = {name: meta for name, rows, meta in parts}
     included = [n for n, rows, _ in parts if rows]
@@ -386,7 +425,9 @@ def fetch_okx_spot_delta(hours: int = 240, price_by_ts: Optional[dict] = None) -
     for r in d.get("data") or []:
         ts = int(r[0]) // 1000
         sell, buy = float(r[1]), float(r[2])  # BTC
-        px = (price_by_ts or {}).get(ts) or 0.0
+        px = (price_by_ts or {}).get(ts)
+        if not px:
+            continue
         rows.append({"ts": ts, "delta": (buy - sell) * px})
     rows.sort(key=lambda x: x["ts"])
     rows = rows[-hours:]
@@ -411,14 +452,10 @@ def fetch_coinbase_spot_delta(hours: int = 240) -> tuple[list[dict], dict]:
 
 
 # ── OI aggregate + candles ────────────────────────────────────────────────────
-def fetch_oi_venues(hours: int = 240) -> tuple[dict[str, list[dict]], dict]:
-    out: dict[str, list[dict]] = {}
-    meta: dict = {}
-
-    # OKX paginate（omit_okx 開時整段跳過）
+def _oi_okx(hours: int) -> tuple[list[dict], dict]:
     okx_by: dict[int, float] = {}
     now_ms = int(time.time() * 1000)
-    for i in range(0 if NO_OKX else max(3, hours // 90 + 2)):
+    for i in range(max(3, hours // 90 + 2)):
         end_ms = now_ms - i * 100 * 3600 * 1000
         begin_ms = end_ms - 100 * 3600 * 1000
         d = _get(
@@ -426,92 +463,82 @@ def fetch_oi_venues(hours: int = 240) -> tuple[dict[str, list[dict]], dict]:
             f"?instId=BTC-USDT-SWAP&period=1H&begin={begin_ms}&end={end_ms}&limit=100"
         )
         for r in d.get("data") or []:
-            okx_by[int(r[0]) // 1000] = float(r[3])
+            okx_by[int(r[0]) // 1000] = r[3]
         time.sleep(0.1)
         if len(okx_by) >= hours:
             break
-    if not NO_OKX:
-        out["okx"] = [{"ts": k, "usd": okx_by[k]} for k in sorted(okx_by)][-hours:]
-        meta["okx"] = {"n": len(out["okx"]), "start_ts": out["okx"][0]["ts"] if out["okx"] else None,
-                       "end_ts": out["okx"][-1]["ts"] if out["okx"] else None, "source": "OKX OI history"}
+    return [{"ts": k, "usd": okx_by[k]} for k in sorted(okx_by)], {"source": "OKX OI history"}
 
+
+def _oi_gate(hours: int) -> tuple[list[dict], dict]:
     gate = _get(
         f"https://api.gateio.ws/api/v4/futures/usdt/contract_stats?contract=BTC_USDT&interval=1h&limit={min(max(hours, 240), 300)}"
     )
-    out["gate"] = sorted(
-        [{"ts": float(r["time"]), "usd": float(r.get("open_interest_usd") or 0)} for r in gate],
-        key=lambda x: x["ts"],
-    )[-hours:]
-    meta["gate"] = {"n": len(out["gate"]), "start_ts": out["gate"][0]["ts"] if out["gate"] else None,
-                    "end_ts": out["gate"][-1]["ts"] if out["gate"] else None, "source": "Gate contract_stats"}
+    return [{"ts": float(r["time"]), "usd": r.get("open_interest_usd")} for r in gate], {"source": "Gate contract_stats"}
 
+
+def _oi_bn(hours: int) -> tuple[list[dict], dict]:
     bn = _get(
         f"https://www.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=1h&limit={min(max(hours, 240), 500)}"
     )
-    out["bn"] = sorted(
-        [{"ts": int(r["timestamp"]) / 1000, "usd": float(r["sumOpenInterestValue"])} for r in bn],
-        key=lambda x: x["ts"],
-    )[-hours:]
-    meta["bn"] = {"n": len(out["bn"]), "start_ts": out["bn"][0]["ts"] if out["bn"] else None,
-                  "end_ts": out["bn"][-1]["ts"] if out["bn"] else None, "source": "BN www openInterestHist（非 fapi）"}
+    return [{"ts": int(r["timestamp"]) / 1000, "usd": r.get("sumOpenInterestValue")} for r in bn], {"source": "BN www openInterestHist（非 fapi）"}
 
-    # Bybit OI (BTC) × price
-    bd, berr = _try_get(
-        f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol=BTCUSDT&intervalTime=1h&limit=200"
-    )
-    bybit_rows = []
-    if bd and not berr and (bd.get("retCode") in (0, "0") or bd.get("result")):
-        # paginate cursor
-        cursor = None
-        got: dict[int, float] = {}
-        for _ in range(5):
-            url = f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol=BTCUSDT&intervalTime=1h&limit=200"
-            if cursor:
-                url += f"&cursor={cursor}"
-            bd2, err2 = _try_get(url)
-            if err2 or not bd2:
-                break
-            lst = (bd2.get("result") or {}).get("list") or []
-            for r in lst:
-                ts = int(r["timestamp"]) // 1000
-                got[ts] = float(r["openInterest"])
-            cursor = (bd2.get("result") or {}).get("nextPageCursor")
-            if not cursor or not lst:
-                break
-            time.sleep(0.08)
-        # convert BTC → USD with BN basis price map later; store btc for now
-        bybit_rows = [{"ts": k, "btc": got[k], "usd": 0.0} for k in sorted(got)][-hours:]
-        meta["bybit"] = {"n": len(bybit_rows), "start_ts": bybit_rows[0]["ts"] if bybit_rows else None,
-                         "end_ts": bybit_rows[-1]["ts"] if bybit_rows else None, "source": "Bybit v5 open-interest",
-                         "unit": "btc→usd via price"}
-    else:
-        meta["bybit"] = {"n": 0, "error": berr or "blocked", "note": "直連失敗則跳過"}
-    out["bybit"] = bybit_rows
 
-    # Bitget: only snapshot — no usable history endpoint found
-    bg, bgerr = _try_get(
-        "https://api.bitget.com/api/v2/mix/market/open-interest?symbol=BTCUSDT&productType=USDT-FUTURES"
-    )
-    if bg and not bgerr:
+def _oi_bybit(hours: int) -> tuple[list[dict], dict]:
+    """Bybit OI (BTC)；USD 由呼叫端以價格換算。直連失敗就跳過，不繞過地區限制。"""
+    got: dict[int, Any] = {}
+    cursor = None
+    for page in range(5):
+        url = "https://api.bybit.com/v5/market/open-interest?category=linear&symbol=BTCUSDT&intervalTime=1h&limit=200"
+        d, err = _try_get(url + (f"&cursor={cursor}" if cursor else ""))
+        if err or not d or not (d.get("retCode") in (0, "0") or d.get("result")):
+            if page:
+                break   # 較舊的分頁拿不到就用已有的
+            raise RuntimeError(err or f"retCode {d.get('retCode') if d else 'empty'}")
+        res = d.get("result") or {}
+        for r in res.get("list") or []:
+            got[int(r["timestamp"]) // 1000] = r["openInterest"]
+        cursor = res.get("nextPageCursor")
+        if not cursor or not res.get("list"):
+            break
+        time.sleep(0.08)
+    return [{"ts": k, "btc": got[k], "usd": 0.0} for k in sorted(got)], {"source": "Bybit v5 open-interest", "unit": "btc→usd via price"}
+
+
+def _oi_bitget(hours: int) -> tuple[list[dict], dict]:
+    bg = _get("https://api.bitget.com/api/v2/mix/market/open-interest?symbol=BTCUSDT&productType=USDT-FUTURES")
+    return ([{"ts": int(bg["data"]["ts"]) // 1000, "btc": bg["data"]["openInterestList"][0]["size"], "usd": 0.0}],
+            {"source": "Bitget OI snapshot only", "note": "無可用 1H 歷史，不納入合計時間序列"})
+
+
+def fetch_oi_venues(hours: int = 240) -> tuple[dict[str, list[dict]], dict]:
+    """各所 OI 歷史。任何一家失敗（地區限制、逾時、格式不符）只排除那一家；無效值（非有限或 <= 0）剔除，不補 0。"""
+    out: dict[str, list[dict]] = {}
+    meta: dict = {}
+    for name, fn in ([] if NO_OKX else [("okx", _oi_okx)]) + [("gate", _oi_gate), ("bn", _oi_bn), ("bybit", _oi_bybit), ("bitget", _oi_bitget)]:
         try:
-            sz = float(bg["data"]["openInterestList"][0]["size"])  # BTC
-            ts = int(bg["data"]["ts"]) // 1000
-            out["bitget"] = [{"ts": ts, "btc": sz, "usd": 0.0}]
-            meta["bitget"] = {"n": 1, "source": "Bitget OI snapshot only", "note": "無可用 1H 歷史，不納入合計時間序列"}
+            raw, m = fn(hours)
+            key = "btc" if raw and "btc" in raw[0] else "usd"
+            rows = sorted(({**r, key: valid(r[key], True)} for r in raw if valid(r[key], True)), key=lambda x: x["ts"])[-hours:]
+            meta[name] = {"n": len(rows), "start_ts": rows[0]["ts"] if rows else None, "end_ts": rows[-1]["ts"] if rows else None, **m}
+            if not rows:
+                warn(f"OI {name}", "沒有有效資料")
         except Exception as e:
-            out["bitget"] = []
-            meta["bitget"] = {"n": 0, "error": str(e)}
-    else:
-        out["bitget"] = []
-        meta["bitget"] = {"n": 0, "error": bgerr or "fail"}
-
+            rows = []
+            meta[name] = {"n": 0, "error": f"{type(e).__name__}: {e}"}
+            warn(f"OI {name}", e)
+        out[name] = rows
     return out, meta
 
 
+OI_TAIL_MAX = 3 * 3600      # 某所最新一筆落後其他所超過這個時間，就整段不納入合計
+OI_HEAD_MAX = 0.25          # 某所起點比最長的那家晚超過視窗的這個比例，也不納入
+
+
 def aggregate_oi_candles(venues: dict[str, list[dict]], price_by_ts: dict, hours: int) -> tuple[list[dict], dict]:
-    """多所 OI USD 合計，再做成 OI K 線（開＝前收、高/低＝max/min）。"""
+    """多所 OI USD 合計，再做成 OI K 線（開＝前收、高/低＝max/min）。
+    所有時間點用同一組交易所：尾端落後或歷史太短的那家整段排除，不會中途加入或退出造成假的跳動。"""
     maps = {}
-    used = []
     for name, rows in venues.items():
         if name == "bitget":
             continue  # snapshot only
@@ -528,11 +555,19 @@ def aggregate_oi_candles(venues: dict[str, list[dict]], price_by_ts: dict, hours
             else:
                 continue
         if m:
-            maps[name] = m
-            used.append(name)
-    # union hours where at least 2 venues or all available
-    # 前向填補各所，並要求核心三所（bn/okx/gate）皆有值，避免尾端缺所造成合計跳水
-    core = [n for n in ("bn", "okx", "gate") if n in maps]
+            maps[name] = {ts: v for ts, v in m.items() if valid(v, True)}
+            if not maps[name]:
+                del maps[name]
+    if maps:
+        newest = max(max(m) for m in maps.values())
+        oldest = max(min(min(m) for m in maps.values()), newest - hours * 3600)
+        for n in list(maps):
+            if newest - max(maps[n]) > OI_TAIL_MAX or min(maps[n]) - oldest > OI_HEAD_MAX * (newest - oldest):
+                warn(f"OI {n}", "時間範圍和其他來源不一致，不納入合計")
+                del maps[n]
+    used = list(maps)
+    # 前向填補各所，並要求納入的每一家都有值，避免缺所造成合計跳水
+    core = used
     all_keys = sorted(set().union(*(m.keys() for m in maps.values())))
     filled = {n: {} for n in maps}
     for n, m in maps.items():
@@ -574,41 +609,24 @@ def fetch_funding_oi_weighted(oi_maps: dict[str, dict[int, float]], n: int = 60)
     funds: dict[str, list[dict]] = {}
     meta = {}
 
-    if not NO_OKX:
-        okx = _get("https://www.okx.com/api/v5/public/funding-rate-history?instId=BTC-USDT-SWAP&limit=100")
-        funds["okx"] = sorted(
-            [{"ts": int(r["fundingTime"]) // 1000, "rate": float(r.get("realizedRate") or r["fundingRate"])}
-             for r in okx["data"]],
-            key=lambda x: x["ts"],
-        )
-        meta["okx"] = {"n": len(funds["okx"])}
-
-    gate = _get("https://api.gateio.ws/api/v4/futures/usdt/funding_rate?contract=BTC_USDT&limit=100")
-    funds["gate"] = sorted([{"ts": int(float(r["t"])), "rate": float(r["r"])} for r in gate], key=lambda x: x["ts"])
-    meta["gate"] = {"n": len(funds["gate"])}
-
-    bd, berr = _try_get("https://api.bybit.com/v5/market/funding/history?category=linear&symbol=BTCUSDT&limit=100")
-    if bd and not berr:
-        funds["bybit"] = sorted(
-            [{"ts": int(r["fundingRateTimestamp"]) // 1000, "rate": float(r["fundingRate"])}
-             for r in (bd.get("result") or {}).get("list") or []],
-            key=lambda x: x["ts"],
-        )
-        meta["bybit"] = {"n": len(funds["bybit"])}
-    else:
-        meta["bybit"] = {"n": 0, "error": berr or "skip"}
-
-    bg, bgerr = _try_get(
-        "https://api.bitget.com/api/v2/mix/market/history-fund-rate?symbol=BTCUSDT&productType=USDT-FUTURES&pageSize=100"
-    )
-    if bg and not bgerr:
-        funds["bitget"] = sorted(
-            [{"ts": int(r["fundingTime"]) // 1000, "rate": float(r["fundingRate"])} for r in bg.get("data") or []],
-            key=lambda x: x["ts"],
-        )
-        meta["bitget"] = {"n": len(funds["bitget"])}
-    else:
-        meta["bitget"] = {"n": 0, "error": bgerr or "skip"}
+    # 任何一家失敗只排除那一家；費率 0 與負值是有效值
+    srcs = [] if NO_OKX else [("okx", "https://www.okx.com/api/v5/public/funding-rate-history?instId=BTC-USDT-SWAP&limit=100",
+                               lambda d: [(int(r["fundingTime"]) // 1000, r.get("realizedRate") or r["fundingRate"]) for r in d["data"]])]
+    srcs += [
+        ("gate", "https://api.gateio.ws/api/v4/futures/usdt/funding_rate?contract=BTC_USDT&limit=100",
+         lambda d: [(int(float(r["t"])), r["r"]) for r in d]),
+        ("bybit", "https://api.bybit.com/v5/market/funding/history?category=linear&symbol=BTCUSDT&limit=100",
+         lambda d: [(int(r["fundingRateTimestamp"]) // 1000, r["fundingRate"]) for r in (d.get("result") or {}).get("list") or []]),
+        ("bitget", "https://api.bitget.com/api/v2/mix/market/history-fund-rate?symbol=BTCUSDT&productType=USDT-FUTURES&pageSize=100",
+         lambda d: [(int(r["fundingTime"]) // 1000, r["fundingRate"]) for r in d.get("data") or []]),
+    ]
+    for name, url, parse in srcs:
+        try:
+            funds[name] = sorted(({"ts": t, "rate": valid(v)} for t, v in parse(_get(url)) if valid(v) is not None), key=lambda x: x["ts"])
+            meta[name] = {"n": len(funds[name])}
+        except Exception as e:
+            meta[name] = {"n": 0, "error": f"{type(e).__name__}: {e}"}
+            warn(f"funding {name}", e)
 
     # all funding timestamps
     all_ts = sorted(set(r["ts"] for rows in funds.values() for r in rows))

@@ -1,5 +1,5 @@
 """Shared helpers: paths, SQLite storage, HTTP session, BTC keyword filter."""
-import json, os, re, sqlite3, time, logging
+import json, math, os, re, sqlite3, time, logging
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +22,20 @@ def setup_logging(level=logging.INFO):
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S")
     logging.getLogger("scrapling").setLevel(logging.WARNING)
+
+
+def valid_num(v, positive=False):
+    """有效數值轉 float；None、NaN、±inf、無法轉換（positive 時連同 <= 0）回 None。0 與負數預設有效。"""
+    try: x = float(v)
+    except (TypeError, ValueError, OverflowError): return None
+    return x if math.isfinite(x) and (x > 0 or not positive) else None
+
+
+def json_safe(o):
+    """遞迴把 NaN／±inf 換成 None，讓輸出是標準 JSON；其他值原樣保留。"""
+    if isinstance(o, dict): return {k: json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)): return [json_safe(v) for v in o]
+    return None if isinstance(o, float) and not math.isfinite(o) else o
 
 
 def is_btc(text: str) -> bool:
