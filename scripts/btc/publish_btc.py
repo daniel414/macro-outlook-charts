@@ -319,11 +319,13 @@ def report_when_line(when, px):
     return f"{when.strftime('%Y.%m.%d %H:%M')} (UTC+8)｜{px}"
 
 def sync_forecast_header(fc, text):
-    """Copy the summary time/price line onto the forecast header."""
+    """Copy the summary time/price line onto the forecast header.
+    短線段不再重複現價與時間，預測文只剩標題有時間，所以寫成 MM/DD HH:MM (UTC+8)（packs/runner.py verify_btc 會檢查這個格式）。
+    摘要標題維持 YYYY.MM.DD，Worker 的更新時間從那裡解析。"""
     if not fc or not text: return fc
     Lsum, Lfc = text.splitlines(), fc.splitlines()
     if len(Lsum) > 1 and len(Lfc) > 1:
-        Lfc[1] = Lsum[1]
+        Lfc[1] = re.sub(r"^\d{4}\.(\d{2})\.(\d{2}) ", r"\1/\2 ", Lsum[1])
         return "\n".join(Lfc)
     return fc
 

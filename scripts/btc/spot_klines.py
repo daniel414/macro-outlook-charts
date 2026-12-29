@@ -1,11 +1,11 @@
-"""共用 BTC 現貨 K 線（stdlib only）。fengge_section.py 與 leverage_cvd.py 共用。
+"""共用 BTC 現貨 K 線（stdlib only）。fengge_section.py、leverage_cvd.py 與 short_model.py 共用。
 來源順序：Binance api.binance.com -> data-api.binance.vision -> OKX BTC-USDT -> Bitstamp btcusd。
 只用公開現貨 API；不用 proxy／VPN，不碰 fapi。來源名稱只進 stderr 與內部欄位，不可寫進公開文字或圖。
 
 統一格式 bar = (open_ms, o, h, l, c, volume_btc, close_ms)，舊→新，毫秒、UTC：
   close_ms   開盤 + 週期 − 1ms（Binance close_time 的定義）；「已收完」一律以 close_ms < now 判斷。
   日／週線   UTC 切，週線自週一 00:00 UTC 起。OKX 用 1Dutc／1Wutc（1D／1W 是 UTC+8 切，不能用）。
-             Bitstamp 沒有週線，用日線合成；開頭不足七天的那一週丟掉。
+             Bitstamp 沒有週線，用日線合成；開頭不足七天的那一週丟掉。日線單次最多 1000 根（約 142 週），要更多才往前分頁。
   Binance    volume = k[5]，BTC 數量。
   OKX        [ts,o,h,l,c,vol,volCcy,volCcyQuote,confirm]，新→舊。現貨取 vol（索引 5）。
   Bitstamp   timestamp 是秒（×1000）；取 volume。
@@ -35,7 +35,7 @@ CACHE_SEC = 300
 FAILS = {"binance451": (("binance", "binance_vision"), 451), "binance418": (("binance", "binance_vision"), 418),
          "binance": (("binance", "binance_vision"), 451), "okx": (("okx",), 503), "bitstamp": (("bitstamp",), 503),
          "binance_okx": (("binance", "binance_vision", "okx"), 451), "all": (SOURCES, 503)}
-_BARS, _RAW, _DEAD, _USED = {}, {}, {}, {}
+_BARS, _RAW, _DEAD, _USED, _QUOTE = {}, {}, {}, {}, {}
 
 
 class SourceError(RuntimeError):
@@ -47,7 +47,7 @@ def log(msg): print(msg, file=sys.stderr)
 
 def reset():
     """清掉程序內的快取與來源狀態（測試用）。"""
-    for d in (_BARS, _RAW, _DEAD, _USED): d.clear()
+    for d in (_BARS, _RAW, _DEAD, _USED, _QUOTE): d.clear()
 
 
 def sources():
@@ -58,6 +58,11 @@ def sources():
 def errors():
     """這次執行失敗過的來源與原因。只供內部輸出。"""
     return dict(_DEAD)
+
+
+def quotes(iv):
+    """這次使用的來源在該週期的成交額（USDT）：{open_ms: 金額}。Bitstamp 沒有這個欄位，回傳空 dict，不以 0 代替。"""
+    return dict(_QUOTE.get((_USED.get(iv), iv), {}))
 
 
 def _injected(source):
@@ -111,6 +116,7 @@ def _binance_raw(source, iv, want):
 
 def _load_binance(source, iv, want):
     d, now = _binance_raw(source, iv, want)
+    _QUOTE[(source, iv)] = {int(r[0]): float(r[7]) for r in d}
     return [(int(r[0]), *map(float, r[1:6]), int(r[6])) for r in d], now
 
 
@@ -130,18 +136,29 @@ def _load_okx(source, iv, want):
             r = by[t]; close = t + STEP[iv] - 1
             bad += (r[8] == "1") != (close < now)
             bars.append((t, *map(float, r[1:6]), close))
-        if not bad: return bars, now
+        if not bad:
+            _QUOTE[(source, iv)] = {t: float(r[7]) for t, r in by.items()}
+            return bars, now
         # confirm 與 close_time 不一致只會發生在剛跨週期那一刻：等一下重抓一次，仍不一致就換來源
         if attempt or os.environ.get("SPOT_KLINE_REPLAY"): break
         time.sleep(2)
     raise SourceError("confirm flag disagrees with close_time")
 
 
-def _load_bitstamp(source, iv, want, name=None):
+def _load_bitstamp(source, iv, want, name=None, end=None):
     if iv == "1w":
-        days, now = _load_bitstamp(source, "1d", min(want * 7 + 7, 1000), "1w")   # 存檔名用 1w，免得和 1d 互相覆蓋
+        need = want * 7 + 7
+        days, now = _load_bitstamp(source, "1d", min(need, 1000), "1w")   # 存檔名用 1w，免得和 1d 互相覆蓋
+        page = 1
+        while need > 1000 and len(days) < need and page < 5 and days:   # 1000 根以內維持單次請求
+            try: older, _ = _load_bitstamp(source, "1d", min(need - len(days), 1000), f"1w_{page}", days[0][0] // 1000 - 1)
+            except SourceError as e:      # 較舊的分頁拿不到就用已有的；夠不夠由 _load 的根數下限決定
+                log(f"SPOT_KLINE_PAGE_FAILED source={source} interval=1w page={page} error={e}"); break
+            older = [b for b in older if b[0] < days[0][0]]
+            if not older: break
+            days = older + days; page += 1
         return weekly(days), now
-    d, now = _request(source, name or iv, f"https://www.bitstamp.net/api/v2/ohlc/btcusd/?step={STEP[iv] // 1000}&limit={min(want, 1000)}")
+    d, now = _request(source, name or iv, f"https://www.bitstamp.net/api/v2/ohlc/btcusd/?step={STEP[iv] // 1000}&limit={min(want, 1000)}" + (f"&end={end}" if end else ""))
     rows = (d.get("data") or {}).get("ohlc") or []
     return sorted((int(r["timestamp"]) * 1000, *(float(r[k]) for k in ("open", "high", "low", "close", "volume")),
                    int(r["timestamp"]) * 1000 + STEP[iv] - 1) for r in rows), now
@@ -155,33 +172,41 @@ def weekly(days):
             for k, g in sorted(wk.items()) if g[0][0] == k]
 
 
-def _load(source, iv, n):
-    """某來源某週期至少 n 根已收 K 線；根數不足、資料過舊或備援有缺根都算失敗。"""
+def _load(source, iv, n, floor=None):
+    """某來源某週期至少 n 根已收 K 線；根數不足、資料過舊或備援有缺根都算失敗。floor：仍抓 n 根，但有 floor 根就接受。"""
+    least = min(n, 999) if floor is None else min(n, floor)
     hit = _BARS.get((source, iv))
-    if hit and time.time() - hit[2] < CACHE_SEC and sum(b[6] < hit[1] for b in hit[0]) >= n: return hit
+    if hit and time.time() - hit[2] < CACHE_SEC and sum(b[6] < hit[1] for b in hit[0]) >= (n if floor is None else least): return hit
     fn = _load_okx if source == "okx" else _load_bitstamp if source == "bitstamp" else _load_binance
     bars, now = fn(source, iv, n + 1)
     closed = sum(b[6] < now for b in bars)
-    if closed < min(n, 999): raise SourceError(f"{iv}: only {closed} closed bars, need {n}")
+    if closed < least: raise SourceError(f"{iv}: only {closed} closed bars, need {least}")
     if bars[-1][6] < now - STEP[iv]: raise SourceError(f"{iv}: stale, last open {bars[-1][0]}")
     if source not in BINANCE and any(b[0] - a[0] != STEP[iv] for a, b in zip(bars, bars[1:])): raise SourceError(f"{iv}: gap in bars")
     _BARS[(source, iv)] = hit = (bars, now, time.time())
     return hit
 
 
-def get_set(specs):
-    """specs = {interval: 已收根數}。回傳 {interval: (bars, now_ms)}，盡量全部來自同一來源；全部失敗丟 RuntimeError。"""
+def get_set(specs, floor=None, optional=()):
+    """specs = {interval: 已收根數}。回傳 {interval: (bars, now_ms)}，盡量全部來自同一來源；全部失敗丟 RuntimeError。
+    floor = {interval: 可接受的最少已收根數}（預設＝specs）。
+    optional：這些週期只向選定的來源要，單獨失敗就不放進回傳值，不為它換掉整組來源。"""
+    floor, extra = floor or {}, {iv: n for iv, n in specs.items() if iv in optional}
+    specs = {iv: n for iv, n in specs.items() if iv not in optional}
     partial = {}
     for s in SOURCES:
         if s in _DEAD: continue
         got = {}
         try:
-            for iv, n in specs.items(): got[iv] = _load(s, iv, n)
+            for iv, n in specs.items(): got[iv] = _load(s, iv, n, floor.get(iv))
         except Exception as e:
             _DEAD[s] = str(e) if isinstance(e, (SourceError, ValueError)) else f"{type(e).__name__}: {e}"
             log(f"SPOT_KLINE_FAILED source={s} error={_DEAD[s]}")
             for iv, h in got.items(): partial.setdefault(iv, (s, h))
             continue
+        for iv, n in extra.items():
+            try: got[iv] = _load(s, iv, n, floor.get(iv))
+            except Exception as e: log(f"SPOT_KLINE_OPTIONAL_MISSING source={s} interval={iv} error={e}")
         return _done({iv: (s, h) for iv, h in got.items()})
     if all(iv in partial for iv in specs): return _done(partial)
     raise RuntimeError("spot klines unavailable: " + "; ".join(f"{k}: {v}" for k, v in _DEAD.items()))

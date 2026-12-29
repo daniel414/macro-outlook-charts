@@ -8,8 +8,8 @@
 未結構脫離時沿用同一套劇本，只更新現價與距觸發價距離。
 結構脫離時才重算主區間與劇本，並寫出脫離原因。
 
-K 線：先試幣安現貨 api.binance.com /api/v3/klines（4h／1d／1w）。
-不准碰 fapi，不用 proxy／VPN／偽裝地區。被擋則改 OKX 或 Bitstamp 現貨。
+K 線：一律由共用模組 spot_klines.py 抓（api.binance.com → data-api.binance.vision → OKX BTC-USDT → Bitstamp btcusd）。
+不准碰 fapi，不用 proxy／VPN／偽裝地區。來源名稱只進 stderr 與內部欄位，不進公開文字。
 
 輸出（預設）／workspace/btc-sentiment/out/short_model_trial/：
   short_model.json   結構化狀態（主區間、劇本價位、檢查結果）
@@ -24,8 +24,6 @@ import re
 import math
 import statistics
 import sys
-import urllib.error
-import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -116,187 +114,58 @@ ATR_LEN = 14
 NEAR_FRAC = 0.30         # 「靠近下沿／上沿」門檻＝區間寬度 × 30%；上沿另以 NEAR_UPPER 為上限
 LEGACY_LEVELS = [INIT_VAL, INIT_FIB_0786, INIT_RANGE_HIGH, INIT_STAND_FIRM[1]]  # R93 盒子的已知價位（不再用失守的 60,000 那套）
 
-BINANCE_SPOT = "https://api.binance.com/api/v3"
-def _lic(key, env):
-    """授權開關（2026-11-26）：btc_summary.json 的 omit_okx／omit_cq，預設關；環境變數 BTC_OMIT_OKX／BTC_OMIT_CQ 可暫時覆蓋。"""
-    v = os.environ.get(env)
-    if v not in (None, ""): return v.strip().lower() in ("1", "true", "yes", "on")
-    _d = os.path.dirname(os.path.abspath(__file__))
-    for p in (os.path.join(_d, "btc_summary.json"), os.path.join(os.path.dirname(_d), "btc_summary.json")):
-        try:
-            if os.path.isfile(p): return bool(json.load(open(p, encoding="utf-8")).get(key, False))
-        except Exception: continue
-    return False
-OKX_CANDLES = "https://www.okx.com/api/v5/market/history-candles"
-BITSTAMP_OHLC = "https://www.bitstamp.net/api/v2/ohlc/btcusd/"
-UA = {"User-Agent": "btc-short-model/1.0"}
-
 DEFAULT_OUT = Path("/workspace/btc-sentiment/out/short_model_trial")
 
 
 # ---------------------------------------------------------------------------
-# HTTP / K 線
+# K 線（共用模組 spot_klines.py）
 # ---------------------------------------------------------------------------
-def _http_json(url: str, timeout: int = 20) -> Any:
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status} {url}")
-        return json.loads(resp.read().decode())
+# 舊的內部來源名稱沿用；兩個 Binance 站都記 binance_spot，實際站名看 kline_sources
+SOURCE_NAMES = {"binance": "binance_spot", "binance_vision": "binance_spot", "okx": "okx_spot", "bitstamp": "bitstamp_spot"}
+SOURCE_NOTES = {"binance": "幣安現貨 api.binance.com", "binance_vision": "幣安現貨 data-api.binance.vision",
+                "okx": "OKX 現貨 BTC-USDT（週線、日線為 UTC 切）", "bitstamp": "Bitstamp 現貨 BTCUSD（週線由日線合成）"}
+WEEKLY_FLOOR = SMA_LEN + SMA_FLAT_SPAN  # 週線較舊的分頁拿不到時，仍足夠算週線 MA120 與走平的最少根數
 
 
-def _bar(open_time_ms: int, o, h, l, c, volume, close_time_ms: int, quote: float, now_ms: int) -> dict:
-    return {
-        "open_time": int(open_time_ms),
-        "open": float(o),
-        "high": float(h),
-        "low": float(l),
-        "close": float(c),
-        "volume": float(volume),
-        "close_time": int(close_time_ms),
-        "quote": float(quote),
-        "closed": int(close_time_ms) < now_ms,
-    }
-
-
-def _fetch_binance(interval: str, limit: int, now_ms: int) -> list[dict]:
-    url = f"{BINANCE_SPOT}/klines?symbol=BTCUSDT&interval={interval}&limit={limit}"
-    data = _http_json(url)
-    rows = []
-    for k in data:
-        rows.append(_bar(k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], now_ms))
-    return rows
-
-
-def _fetch_binance_ticker() -> float:
-    data = _http_json(f"{BINANCE_SPOT}/ticker/price?symbol=BTCUSDT")
-    return float(data["price"])
-
-
-def _okx_bar(interval: str) -> str:
-    return {"1h": "1H", "4h": "4H", "1d": "1D", "1w": "1W"}[interval]
-
-
-def _fetch_okx(interval: str, limit: int, now_ms: int) -> list[dict]:
-    bar = _okx_bar(interval)
-    # OKX 單次最多 300，若不夠再往前翻頁
-    rows: list[dict] = []
-    after = None
-    remain = max(limit, 1)
-    while remain > 0:
-        batch = min(remain, 300)
-        url = f"{OKX_CANDLES}?instId=BTC-USDT&bar={bar}&limit={batch}"
-        if after:
-            url += f"&after={after}"
-        payload = _http_json(url)
-        data = payload.get("data") or []
-        if not data:
+def _spot_klines():
+    """spot_klines.py 在專案根目錄；從 scripts/ 執行時要往上一層找。"""
+    here = Path(__file__).resolve().parent
+    for d in (here, here.parent):
+        if (d / "spot_klines.py").is_file():
+            if str(d) not in sys.path:
+                sys.path.append(str(d))
             break
-        # 回傳由新到舊；欄位 ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm
-        chunk = []
-        for k in data:
-            ts = int(k[0])
-            # OKX 的 ts 是開盤時間；週期毫秒
-            ms = {"1H": 3600000, "4H": 14400000, "1D": 86400000, "1W": 604800000}[bar]
-            chunk.append(_bar(ts, k[1], k[2], k[3], k[4], k[5], ts + ms - 1, k[7] if len(k) > 7 else k[6], now_ms))
-        rows = chunk[::-1] + rows
-        after = int(data[-1][0])
-        remain -= len(data)
-        if len(data) < batch:
-            break
-    return rows
+    import spot_klines
+    return spot_klines
 
 
-def _bitstamp_step(interval: str) -> int:
-    return {"1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}[interval]
+def _bar(b: tuple, quote: float | None, now_ms: int) -> dict:
+    return {"open_time": b[0], "open": b[1], "high": b[2], "low": b[3], "close": b[4], "volume": b[5],
+            "close_time": b[6], "quote": quote, "closed": b[6] < now_ms}
 
 
-def _bitstamp_weekly(limit: int, now_ms: int) -> list[dict]:
-    """Bitstamp 沒有週線（step 604800 會回 400）：用日線合成週一 00:00 UTC 起算的週線，和幣安週線同一個切法。"""
-    days = _fetch_bitstamp("1d", 1000, now_ms)
-    weeks: dict[int, list[dict]] = {}
-    for r in days:
-        d = datetime.fromtimestamp(r["open_time"] / 1000, UTC)
-        wk = int((d - timedelta(days=d.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
-        weeks.setdefault(wk, []).append(r)
-    rows = []
-    for wk in sorted(weeks):
-        g = weeks[wk]
-        close_ms = wk + 7 * 86400 * 1000 - 1
-        rows.append(_bar(wk, g[0]["open"], max(x["high"] for x in g), min(x["low"] for x in g), g[-1]["close"],
-                         sum(x["volume"] for x in g), close_ms, 0.0, now_ms))
-    return rows[-limit:]
-
-
-def _fetch_bitstamp(interval: str, limit: int, now_ms: int) -> list[dict]:
-    if interval == "1w":
-        return _bitstamp_weekly(limit, now_ms)
-    step = _bitstamp_step(interval)
-    url = f"{BITSTAMP_OHLC}?step={step}&limit={min(limit, 1000)}"
-    payload = _http_json(url)
-    data = payload.get("data", {}).get("ohlc") or []
-    rows = []
-    for k in data:
-        ts = int(k["timestamp"]) * 1000
-        close_ms = ts + step * 1000 - 1
-        rows.append(_bar(ts, k["open"], k["high"], k["low"], k["close"], k["volume"], close_ms, 0.0, now_ms))
-    rows.sort(key=lambda r: r["open_time"])
-    return rows
-
-
-def fetch_market(limit_4h: int = 500, limit_1d: int = 400, limit_1w: int = 200, skip_ticker: bool = False) -> dict:
-    """回傳 klines 與來源名稱。失敗才往下一個免費現貨來源。
-    skip_ticker：發布端已傳入統一現價時，不再自己抓 ticker，暫用最後一根 K 線收盤，稍後覆寫。"""
-    now_ms = int(datetime.now(UTC).timestamp() * 1000)
-    errors = []
-
-    try:
-        d1 = _fetch_binance("1d", limit_1d, now_ms)
-        h4 = _fetch_binance("4h", limit_4h, now_ms)
-        w1 = _fetch_binance("1w", limit_1w, now_ms)
-        try:
-            h1 = _fetch_binance("1h", 200, now_ms)
-        except Exception as e:
-            h1 = []
-            errors.append(f"binance 1h: {type(e).__name__}: {e}")
-        if skip_ticker:
-            px = (h4[-1]["close"] if h4 else d1[-1]["close"])
-        else:
-            try:
-                px = _fetch_binance_ticker()
-            except Exception:
-                px = (h4[-1]["close"] if h4 else d1[-1]["close"])
-        return {"source": "binance_spot", "source_note": "幣安現貨 api.binance.com /api/v3/klines",
-                "klines": {"4h": h4, "1d": d1, "1w": w1, "1h": h1}, "price": px, "errors": errors}
-    except Exception as e:
-        errors.append(f"binance: {type(e).__name__}: {e}")
-
-    try:
-        if _lic("omit_okx", "BTC_OMIT_OKX"): raise RuntimeError("omit_okx")
-        d1 = _fetch_okx("1d", limit_1d, now_ms)
-        h4 = _fetch_okx("4h", limit_4h, now_ms)
-        w1 = _fetch_okx("1w", limit_1w, now_ms)
-        px = h4[-1]["close"] if h4 else d1[-1]["close"]
-        return {"source": "okx_spot", "source_note": "OKX 現貨 BTC-USDT history-candles（幣安被擋）",
-                "klines": {"4h": h4, "1d": d1, "1w": w1}, "price": px, "errors": errors}
-    except Exception as e:
-        errors.append(f"okx: {type(e).__name__}: {e}")
-
-    try:
-        d1 = _fetch_bitstamp("1d", limit_1d, now_ms)
-        h4 = _fetch_bitstamp("4h", limit_4h, now_ms)
-        w1 = _fetch_bitstamp("1w", min(limit_1w, 1000), now_ms)
-        try:
-            h1 = _fetch_bitstamp("1h", 200, now_ms)
-        except Exception as e:
-            h1 = []
-            errors.append(f"bitstamp 1h: {type(e).__name__}: {e}")
-        px = h4[-1]["close"] if h4 else d1[-1]["close"]
-        return {"source": "bitstamp_spot", "source_note": "Bitstamp 現貨 BTCUSD ohlc（幣安與 OKX 被擋；週線由日線合成）",
-                "klines": {"4h": h4, "1d": d1, "1w": w1, "1h": h1}, "price": px, "errors": errors}
-    except Exception as e:
-        errors.append(f"bitstamp: {type(e).__name__}: {e}")
-        raise RuntimeError("所有現貨 K 線來源都失敗：" + " | ".join(errors))
+def fetch_market(limit_4h: int = 500, limit_1d: int = 400, limit_1w: int = 200, limit_1h: int = 200) -> dict:
+    """回傳 klines、來源與現價。根數含最後一根未收完的 K 線（closed=False）。
+    1h 只供站穩後的停損判斷：選定的來源單獨缺 1h 時給空列表，和原本一樣可以省略，不為它換掉整組來源。
+    現價用同一來源最後一根 4h K 線的收盤（未收完的那根就是最新成交價），不另外請求 ticker；發布端有傳現價時稍後覆寫。"""
+    sk = _spot_klines()
+    limits = {"1d": limit_1d, "4h": limit_4h, "1w": limit_1w, "1h": limit_1h}
+    got = sk.get_set({iv: n - 1 for iv, n in limits.items()}, floor={"1w": WEEKLY_FLOOR}, optional=("1h",))
+    used = {iv: s for iv, s in sk.sources().items() if iv in got}
+    klines, missing = {"1h": []}, {}
+    for iv, (bars, now_ms) in got.items():
+        q = sk.quotes(iv)
+        klines[iv] = [_bar(b, q.get(b[0]), now_ms) for b in bars[-limits[iv]:]]
+        if any(r["quote"] is None for r in klines[iv]):
+            missing[iv] = ["quote"]
+    if "1h" not in got:
+        missing["1h"] = ["klines"]
+    names = {SOURCE_NAMES[s] for s in used.values()}
+    source = names.pop() if len(names) == 1 else "mixed_spot"
+    print(f"SHORT_KLINE_SOURCE {source} " + " ".join(f"{iv}={s}" for iv, s in used.items()), file=sys.stderr)
+    return {"source": source, "source_note": "；".join(SOURCE_NOTES[s] for s in dict.fromkeys(used.values())),
+            "sources": used, "missing_fields": missing, "klines": klines, "price": klines["4h"][-1]["close"],
+            "errors": [f"{k}: {v}" for k, v in sk.errors().items()]}
 
 
 # ---------------------------------------------------------------------------
@@ -1209,10 +1078,12 @@ def rules_sync_check(prev_state: dict | None = None) -> dict:
 _RULES_STATUS: dict = {}
 
 
-def write_rules_internal(out_dir: Path, now: datetime, rs: dict, rv: dict, errs: list[str]) -> None:
-    """內部用：規則同步狀態、規則判斷、用到哪幾句。網站、發布程式、中長線模型都不讀這個檔。"""
+def write_rules_internal(out_dir: Path, now: datetime, rs: dict, rv: dict, errs: list[str], market: dict) -> None:
+    """內部用：規則同步狀態、規則判斷、用到哪幾句、K 線來源與缺值欄位。網站、發布程式、中長線模型都不讀這個檔。"""
     data = {"generated_at": fmt_time(now), "rules_revision": RULES_REVISION, "rules_sync": rs,
-            "rules": rv, "rules_sentence_check": {"ok": not errs, "max": RULES_MAX_SENTENCES, "errors": errs}}
+            "rules": rv, "rules_sentence_check": {"ok": not errs, "max": RULES_MAX_SENTENCES, "errors": errs},
+            "kline_source": market["source"], "kline_sources": market.get("sources") or {},
+            "kline_missing_fields": market.get("missing_fields") or {}, "fetch_errors": market.get("errors") or []}
     try:
         (out_dir / "short_model_internal.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     except OSError:
@@ -2087,9 +1958,10 @@ def _strip_datetimes(text: str) -> str:
 
 
 def collect_numbers(text: str) -> dict[str, int]:
-    """正規化後的數字 → 出現次數（60,000 與 60000 視為同一個）。"""
+    """正規化後的數字 → 出現次數（60,000 與 60000 視為同一個）。MA120、4 小時、4h 是指標與週期名稱，不算數字。"""
     counts: dict[str, int] = {}
-    for m in re.finditer(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d+", _strip_datetimes(text)):
+    text = re.sub(r"MA\d+|\d+ ?(?:小時|[hH](?![A-Za-z]))", " ", _strip_datetimes(text))
+    for m in re.finditer(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d+", text):
         key = m.group(0).replace(",", "")
         if "." in key:
             key = key.rstrip("0").rstrip(".")
@@ -2119,6 +1991,50 @@ def unique_number_errors(*parts: tuple[str, str]) -> list[str]:
             detail = "、".join(f"{format_number_key(k)} 出現 {n} 次" for k, n in dups)
             errs.append(f"{label} 數字重複：{detail}")
     return errs
+
+
+_N = r"\d[\d,.]*"
+# 價位第一次出現時的稱呼：(前文, 後文, 名稱)，由上往下第一個符合的為準
+_PRICE_ROLES = [(re.compile(a + r"$"), re.compile(b), name) for a, b, name in [
+    (r"現價[｜ ]", "", "現價的位置"),
+    ("", r" ?確認帶", "確認帶"), (r"上沿確認到 ", "", "確認帶"),
+    ("", r" (?:是跌破後的)?回踩線", "回踩線"), (r"回踩線? ", "", "回踩線"),
+    (rf"(?:主區間是?|還是) ?{_N} ?[到–] ?", "", "上沿"), (rf"前高框是? ?{_N} ?[到–] ?", "", "框上緣"),
+    (rf"中段(?:大約)? ?{_N} ?[到–] ?", "", "中段上緣"), (r"中段上緣 ", "", "中段上緣"),
+    (r"(?:主區間是?|還是) ?", "", "下沿"), (r"前高框是? ?", "", "框下緣"), (r"中段(?:下緣)?(?:大約)? ?", "", "中段下緣"),
+    (r"下沿是? ?", "", "下沿"), (r"上沿 ?", "", "上沿"), (r"停損(?:放在)? ", "", "停損價"), (r"壓力 ", "", "那道壓力"),
+    (r"更深的錨? ?", "", "更深的錨"), (r"(?:靠近|分批) ", "", "分批價"), (r"MA120 在 ", "", "MA120"),
+    (r"跌破 ", "", "剛跌破的價位"),
+]]
+
+
+def dedupe_prices(text: str, title_price: float | None = None) -> str:
+    """同一個價位第二次出現時，改用前文已經提過的名稱指稱（例如停損剛好等於下沿），操作指示不變。
+    title_price：這段文字會接在寫了現價的標題下面，現價視為已經出現過。"""
+    seen = {} if title_price is None else {fmt_px(title_price): "現價的位置"}
+    out, pos = "", 0
+    for m in re.finditer(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", text):
+        pre, post, num = out + text[pos:m.start()], text[m.end():], m.group(0)
+        pos = m.end()
+        name = seen.get(num)
+        if name is None:
+            seen[num] = next((n for a, b, n in _PRICE_ROLES if a.search(pre) and b.match(post)), "前面那個價位")
+            out = pre + num
+            continue
+        same = f"和{name.removesuffix('的位置')}同價"
+        pre = pre.rstrip(" ")
+        pos += len(post) - len(post.lstrip(" "))
+        post = post.lstrip(" ")
+        if post.startswith(("確認帶", "回踩線")):
+            word = same + "的"
+        elif re.search(r"(?:在|收回|跌破|收破|站穩|靠近|是|到|–|、|的)$", pre):
+            word = name
+        elif post.startswith(("上方", "下方")):
+            word = ""  # 前面已經有上沿、下沿這類名稱
+        else:
+            word = same if pre.endswith(("停損", "分批")) else "，" + same
+        out = pre + word
+    return out + text[pos:]
 
 
 def text_pressures(*texts: str) -> tuple[list[str], list[str]]:
@@ -2289,16 +2205,16 @@ def ma120_voice(ma_d: dict | None, style: str = "btc") -> str:
     sma = fmt_px(ma_d["sma"])
     if ma_d.get("price_below") and not ma_d.get("heavy_long_ok"):
         if style == "btc":
-            return f"價格還在 MA120（{sma}）下方，均線還沒走平後被站上，只做現貨或小倉的反彈單，重倉合約多先不要碰。"
-        return f"價格還在 MA120（{sma}）下方，均線還沒走平後被站上，只做現貨或小倉反彈，重倉合約多先不要碰"
+            return f"MA120 在 {sma}，價格還在均線下方，還沒等到均線走平後被站上，只做現貨或小倉的反彈單，重倉合約多先不要碰。"
+        return f"MA120 在 {sma}，價格還在均線下方，還沒等到均線走平後被站上，只做現貨或小倉反彈，重倉合約多先不要碰"
     if ma_d.get("price_below"):
         if style == "btc":
-            return f"價格還在 MA120（{sma}）下方，只做現貨或小倉的反彈單，重倉合約多先不要碰。"
-        return f"價格還在 MA120（{sma}）下方，只做現貨或小倉反彈，重倉合約多先不要碰"
+            return f"MA120 在 {sma}，價格還在均線下方，只做現貨或小倉的反彈單，重倉合約多先不要碰。"
+        return f"MA120 在 {sma}，價格還在均線下方，只做現貨或小倉反彈，重倉合約多先不要碰"
     if ma_d.get("heavy_long_ok"):
-        s = f"收盤已在 MA120（{sma}）上方且均線走平，可考慮重倉合約多"
+        s = f"MA120 在 {sma}，收盤已在均線上方且均線走平，可考慮重倉合約多"
         return s + "。" if style == "btc" else s
-    s = f"收盤已在 MA120（{sma}）上方，但仍要看是否走平後被站上"
+    s = f"MA120 在 {sma}，收盤已在均線上方，但仍要看是否走平後被站上"
     return s + "。" if style == "btc" else s
 
 
@@ -2360,8 +2276,15 @@ def invalid_reason_voice(check: dict) -> str:
 
 
 def render_btc_short(now: datetime, market: dict, rng: dict, check: dict, ma_d: dict, ma_w: dict, macd_d: dict, macd_4: dict, scenarios: list[dict],
-                     rv: dict | None = None, macd_w: dict | None = None) -> str:
-    """一段連貫文字：不加摘要行、不加劇本行，每個價位只出現一次。"""
+                     rv: dict | None = None, macd_w: dict | None = None, titled: bool = False) -> str:
+    """一段連貫文字：不加摘要行、不加劇本行，每個價位只出現一次。
+    titled=True：給走勢預測用，標題已有同一份現價與時間，開頭不再重複。"""
+    text = _btc_short_text(now, market, rng, check, ma_d, macd_d, macd_4, rv, macd_w, titled)
+    return dedupe_prices(text, market["price"] if titled else None)
+
+
+def _btc_short_text(now: datetime, market: dict, rng: dict, check: dict, ma_d: dict, macd_d: dict, macd_4: dict,
+                    rv: dict | None, macd_w: dict | None, titled: bool) -> str:
     price = market["price"]
     st = voice_state(check, rng)
     time_s = fmt_time_text(now)
@@ -2369,7 +2292,7 @@ def render_btc_short(now: datetime, market: dict, rng: dict, check: dict, ma_d: 
     ma = r_pre + ma120_voice(ma_d, "btc")
     macd = macd_voice(macd_d, macd_4, "btc") + r_post
     probe = probe_voice(check)
-    head = f"現價 {fmt_px(price)}，{time_s}，"
+    head = "" if titled else f"現價 {fmt_px(price)}，{time_s}，"
     if check.get("_anchor_depart"):
         head += check["_anchor_depart"]
     if st == "no_range":
@@ -2699,10 +2622,10 @@ def load_btc_bank_target(path: Path | None = None) -> str | None:
             s,
         )
         if m:
-            return m.group(1).rstrip("；;）)") + "）"
+            return m.group(1).replace("（", "，")
         m = re.search(r"投行目標｜\s*(.+)$", s)
         if m:
-            return m.group(1).strip()
+            return re.sub(r"[（(]([^）)]*)[）)]", r"，\1", m.group(1)).strip()
     return None
 
 
@@ -2727,7 +2650,7 @@ def render_report(now: datetime, market: dict, rng: dict, check: dict, ma_d: dic
     if probe:
         obs += probe
     lines.append("觀察｜" + obs)
-    return "\n".join(lines) + "\n"
+    return dedupe_prices("\n".join(lines) + "\n")
 
 
 def render_report_slim(now: datetime, market: dict, rng: dict, check: dict, ma_d: dict, macd_d: dict, macd_4: dict | None = None) -> str:
@@ -2752,7 +2675,7 @@ def render_report_slim(now: datetime, market: dict, rng: dict, check: dict, ma_d
     text = "\n".join(lines)
     if not text.endswith("\n"):
         text += "\n"
-    return text
+    return dedupe_prices(text)
 
 
 # ---------------------------------------------------------------------------
@@ -2810,7 +2733,7 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
     if market is None and market_file:
         market = json.loads(Path(market_file).read_text())
     if market is None:
-        market = fetch_market(skip_ticker=price is not None)
+        market = fetch_market()
         if os.environ.get("SHORT_MODEL_SAVE_MARKET"):
             Path(os.environ["SHORT_MODEL_SAVE_MARKET"]).write_text(json.dumps(market))
     if price is not None:
@@ -2914,6 +2837,7 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
         "generated_at": fmt_time(now),
         "kline_source": market["source"],
         "kline_source_note": market["source_note"],
+        "kline_sources": market.get("sources") or {},
         "fetch_errors": market.get("errors") or [],
         "price": market["price"],
         "main_range": rng,
@@ -2945,7 +2869,7 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
     rules_errs = rules_sentence_errors(btc_txt, rv)
     report_txt = render_report(now, market, rng, check, ma_d, macd_d, macd_4)
     slim_txt = render_report_slim(now, market, rng, check, ma_d, macd_d, macd_4)
-    forecast_short = "【短線】\n" + btc_txt
+    forecast_short = "【短線】\n" + render_btc_short(now, market, rng, check, ma_d, ma_w, macd_d, macd_4, state["scenarios"], rv=rv, macd_w=macd_w, titled=True)
     if not forecast_short.endswith("\n"):
         forecast_short += "\n"
     direction, target, invalid = bias_line(check, rng, ma_d)
@@ -2980,7 +2904,8 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
     }
     payload["levels"] = levels
     # 中止的只有：數字重複、支撐壓力放錯邊。中止時不寫任何輸出檔，發布端會看到失敗並標記沿用舊段。
-    uniq_errs = unique_number_errors(("/btc 短線段", btc_txt), ("report_slim.txt", slim_txt))
+    uniq_errs = unique_number_errors(("/btc 短線段", btc_txt), ("report_slim.txt", slim_txt),
+                                    ("標題加【短線】段", fmt_px(market["price"]) + "\n" + forecast_short))
     uniq_errs += support_pressure_errors(sp_view, px_f, sp_text)
     uniq_errs += rules_errs
     uniq_errs += level_role_errors(rng, sp_view, px_f, btc_txt, slim_txt, levels["watch"])
@@ -3001,7 +2926,7 @@ def run(out_dir: Path, force_recompute: bool = False, seed: bool = False, market
     (out_dir / "report_slim.txt").write_text(slim_txt)
     (out_dir / "forecast_short.txt").write_text(forecast_short)
     (out_dir / "levels.json").write_text(json.dumps(levels, ensure_ascii=False) + "\n")
-    write_rules_internal(out_dir, now, rs, rv, rules_errs)
+    write_rules_internal(out_dir, now, rs, rv, rules_errs, market)
     # 狀態檔只保留劇本與主區間，供隔日比對；不把每次現價寫死成新劇本
     persist = {
         "version": state.get("version", 1),
@@ -3079,13 +3004,54 @@ def demo_states(out_dir: Path) -> int:
     for name, market, r, check, rv in rule_cases:
         cases.append((name, market, r, check))
         rvs[name] = rv
+    r93 = init_state()["main_range"]
+    up = {**rng, "broken_zone": [60000.0, 60500.0], "high_former_low": True}
+    rec = lambda lv: {"reclaim_pending": {"level": lv}}
+    over = lambda **k: {"overhead_levels": [70000.0], "pressure": {"kind": "overhead", "level": 70000.0, "former_low": True, "need_reclaim": False, "above_confirm": False, **k}}
+    brk = lambda lv, **k: {"r93_break": {"on": lv is not None, "level": lv, "pending": None, "reclaimed": None, **k}, "_r93": True, "_r93_low": r93["low"]}
+    down_ma = ma_d
+    text_cases = [  # (名稱, 現價, 區間, check 補充, 位置, rv 補充, 日線均線)
+        ("16_r93_lower", 57900.0, r93, brk(None), "lower_zone", {}, down_ma),
+        ("17_r93_lower_pending", 57200.0, r93, brk(None, pending=57300.0), "lower_zone", {}, down_ma),
+        ("18_r93_below_mid", 59000.0, r93, {**brk(None, reclaimed=57800.0), "_below_mid": True}, "mid", {}, down_ma),
+        ("19_r93_mid", 61000.0, r93, brk(None), "mid", {}, down_ma),
+        ("20_r93_upper_half", 62500.0, r93, brk(None), "upper_half", {}, down_ma),
+        ("21_r93_upper", 64200.0, r93, brk(None), "upper_zone", {}, down_ma),
+        ("22_r93_risk_low", 56500.0, r93, brk(57300.0), "lower_zone", {}, down_ma),
+        ("23_r93_risk_pullback", 57500.0, r93, brk(57800.0), "lower_zone", {}, down_ma),
+        ("24_r93_below_anchor", 54900.0, r93, {**brk(57300.0), "_below_anchor": True, "_deep_anchor": "55,130"}, "lower_zone", {}, down_ma),
+        ("25_reclaim_edge", 67200.0, rng, rec(67000.0), "upper_zone", {}, down_ma),
+        ("26_reclaim_other", 68500.0, rng, rec(69000.0), "upper_zone", {}, down_ma),
+        ("27_overhead", 68500.0, up, over(), "upper_zone", {}, down_ma),
+        ("28_overhead_in_confirm", 67200.0, up, over(in_confirm=True, near_level=67500.0), "upper_zone", {}, down_ma),
+        ("29_overhead_need_reclaim", 67200.0, up, over(in_confirm=True, need_reclaim=True, near_level=67500.0), "upper_zone", {}, down_ma),
+        ("30_above_edge", 67800.0, up, {"pressure": {"kind": "above_edge", "level": 67000.0, "former_low": True}}, "upper_zone", {}, down_ma),
+        ("31_probe_upper", 66900.0, rng, {"fourh_probe": "upper", "fourh_consecutive": 4}, "upper_zone", {}, down_ma),
+        ("32_probe_lower", 60100.0, rng, {"fourh_probe": "lower", "fourh_consecutive": 1}, "lower_zone", {}, down_ma),
+        ("33_false_break_down_bull", 62500.0, rng, {}, "mid", {"cycle": "bull", "false_break": {"side": "down", "extreme": 59510.0}}, {**ma_d, "sma": 58000.0, "price_below": False, "heavy_long_ok": True}),
+        ("34_ma_above", 64655.0, rng, {}, "mid", {}, {**ma_d, "sma": 58000.0, "price_below": False}),
+        ("35_ma_below_hugging", 64655.0, rng, {}, "mid", {}, {**ma_d, "sma": 64900.0, "price_below": True, "heavy_long_ok": True}),
+        ("36_anchor_depart", 64655.0, rng, {"_anchor_depart": "日線收盤跌破 57,800 且沒收回，短線區間已重畫。"}, "mid", {}, down_ma),
+        ("37_same_price_upper", 67000.0, rng, {}, "upper_zone", {"false_break": {"side": "up", "extreme": 67500.0}}, {**ma_d, "sma": 67000.0}),
+        ("38_same_price_low_stop", 61800.0, {**rng, "final_stop": 60000.0}, {}, "lower_zone", {}, {**ma_d, "sma": 67500.0}),
+    ]
+    mas = {}
+    for name, px, r, extra, pos, rvx, ma in text_cases:
+        cases.append((name, {"price": px, "klines": {}}, r, {**chk(pos), "price": px, **extra}))
+        rvs[name] = {**rv0, **rvx}
+        mas[name] = ma
     failed = 0
     for name, market, r, check in cases:
+        ma_d = mas.get(name, down_ma)
         btc = render_btc_short(now, market, r, check, ma_d, {}, macd_d, macd_4, [], rv=rvs[name], macd_w={"ok": True, "line": -500})
         slim = render_report_slim(now, market, r, check, ma_d, macd_d, macd_4)
+        fc = "【短線】\n" + render_btc_short(now, market, r, check, ma_d, {}, macd_d, macd_4, [], rv=rvs[name], macd_w={"ok": True, "line": -500}, titled=True)
+        titled = f"BTC 走勢預測\n{fmt_time_text(now)}｜BTC {fmt_px(market['price'])}\n\n{fc}"
+        (out_dir / f"{name}_forecast.txt").write_text(titled)
+        (out_dir / f"{name}_report.txt").write_text(render_report(now, market, r, check, ma_d, macd_d, macd_4))
         (out_dir / f"{name}_btc.txt").write_text(btc)
         (out_dir / f"{name}_slim.txt").write_text(slim)
-        errs = unique_number_errors(("/btc 短線段", btc), ("report_slim.txt", slim))
+        errs = unique_number_errors(("/btc 短線段", btc), ("report_slim.txt", slim), ("標題加【短線】段", titled))
         if r:
             _sp = support_pressure_view(r, check, float(market["price"]))
             _spt = support_pressure_text(_sp)
@@ -3093,7 +3059,9 @@ def demo_states(out_dir: Path) -> int:
             errs += text_pressure_errors(_sp, btc, slim, levels=known_levels(r, check))
             (out_dir / f"{name}_support_pressure.txt").write_text(_spt + "\n")
         other = []
-        blob = btc + slim
+        blob = btc + slim + fc
+        if re.search(r"[（(\[]", blob.replace("(UTC+8)", "")):
+            other.append("出現括號註記")
         if "劇本：" in blob or blob.lstrip().startswith("短線："):
             other.append("仍有摘要行或劇本行")
         if "數天" in blob or "數週" in blob or "數周" in blob:
