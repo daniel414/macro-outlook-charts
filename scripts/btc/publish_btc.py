@@ -81,7 +81,8 @@ def make_cards(stamp, out_dir, extra=()):
         if r.stderr: print(r.stderr.rstrip(), file=sys.stderr)
         line = next((ln for ln in r.stdout.splitlines() if ln.startswith("CARDS_JSON ")), "")
         if r.returncode != 0 or not line: raise RuntimeError(f"btc_cards exit {r.returncode}")
-        return [c for c in json.loads(line[11:]) if c["id"] in CARD_IDS and os.path.getsize(c["image"]) > 0]
+        return [dict(c, title=strip_tz(c["title"]), subtitle=strip_tz(c["subtitle"])) for c in json.loads(line[11:])
+                if c["id"] in CARD_IDS and os.path.getsize(c["image"]) > 0]
     except Exception as e:
         print("WARN cards skipped:", type(e).__name__, e, file=sys.stderr); return []
 def write_cards_dry(cards, out_dir):
@@ -176,6 +177,24 @@ def drop_empty_sections(text):
         elif out and out[-1] == DIV: out.pop()
         i = k
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).rstrip()
+# /btc 公開文字不寫任何時區（2026-12-29 起）。TZ_LABEL 與 packs/runner.py 的同名常數相同，改一邊要一起改。/btckol 不套用
+TZ_LABEL = (r"(?:(?<![A-Za-z])(?:UTC|GMT)(?![A-Za-z])(?:[ \t]?[+\-−–＋－][ \t]?\d{1,2}(?::?\d{2})?(?![\d/])|\d{1,2}(?![\d:/]))?"
+            r"|(?<![A-Za-z])(?:Asia|America|Europe|Etc)/[A-Za-z_]+"
+            r"|(?:[台臺][北灣]|香港|北京|上海|新加坡|東京|日本|韓國|首爾|倫敦|紐約|美[東西中]|美國(?:[東西中]部)?|[東西]部|歐洲|格林威治|世界協調|協調世界|國際標準)(?:標準|夏令|夏季|冬令)?時間"
+            r"|東八區|(?<![A-Za-z])(?:Taipei|Taiwan|Hong Kong|Beijing|New York|Eastern|Pacific) (?:Standard |Daylight )?Time(?![A-Za-z])"
+            r"|(?<![A-Za-z@])(?-i:EST|EDT|PST|PDT|CST|HKT|JST|KST|SGT|BST|CET|CEST)(?![A-Za-z])"
+            r"|(?<=\d:\d\d)[ \t]?\+\d{2}:?\d{2}(?!\d))")
+_TZ_ITEM = r"(?:時區[ \t]*[：:]?[ \t]*)?" + TZ_LABEL
+_TZ_ANY = r"(?:[（(\[][ \t]*" + _TZ_ITEM + r"(?:[ \t,，、/／]*" + _TZ_ITEM + r")*[ \t]*[）)\]]|" + _TZ_ITEM + ")"
+_TZ_STRIP = re.compile(r"[ \t]*" + _TZ_ANY + r"(?:[ \t]*" + _TZ_ANY + r")*[ \t]*", re.I)
+def strip_tz(text):
+    """拿掉時區標示，時間本身不動。前後接得上時最多留一個空格，不留行尾空白或雙空格；沒有時區時原文一字不動。"""
+    def gap(m):
+        a, b = m.string[:m.start()][-1:], m.string[m.end():][:1]
+        if not (a.isalnum() or a in tuple("）)】%")) or not (b.isalnum() or b in tuple("（(+-−$@")): return ""
+        spaced = m.group(0)[0] in " \t" or m.group(0)[-1] in " \t"
+        return " " if spaced or (a.isascii() and b.isascii()) else ""
+    return _TZ_STRIP.sub(gap, text) if text else text
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u20E3]")
 def bdate(s):
     m = re.match(r"\d{4}-(\d\d)-(\d\d) (\d\d:\d\d)", s or "")
@@ -184,17 +203,19 @@ CHANGE_FILE = os.path.join(HERE, "out/change_text.txt")
 def change_text():
     try:
         if time.time() - os.path.getmtime(CHANGE_FILE) > 3 * 3600: return ""  # stale: skip
-        return clean_public(EMOJI.sub("", open(CHANGE_FILE).read()).strip())
+        return strip_tz(clean_public(EMOJI.sub("", open(CHANGE_FILE).read()).strip()))
     except Exception:
         return ""
 LEAD_FILE = os.path.join(HERE, "out/lead_text.txt")
 PRICE = {}   # set by apply_chainlink(): old/new price strings, source label, check details
+WHEN_ONLY = re.compile(r"(?:更新 )?(?:\d{4}\.\d{2}\.\d{2}|\d{2}/\d{2}) \d{2}:\d{2}")   # 標題第二行只有時間、沒有現價
 def apply_chainlink(text, ref=None):
     """Current price = Chainlink BTC/USD (Daniel 2026-10-27). Sanity: diff vs existing source < 0.5%, updatedAt <= 2h,
     else keep the existing (exchange kline) price. Source label stays in log/json only, not in user-facing text."""
     L = text.splitlines()
     m = re.search(r"｜BTC ([\d,]+(?:\.\d+)?)", L[1]) if len(L) > 1 else None
-    if not m and not (len(L) > 1 and L[1].endswith("(UTC+8)")): return text
+    # 沒有現價的標題：/btc 是「YYYY.MM.DD HH:MM」；結尾帶 (UTC+8) 的是 /btckol 與舊稿格式，保留相容
+    if not m and not (len(L) > 1 and (WHEN_ONLY.fullmatch(L[1]) or L[1].endswith("(UTC+8)"))): return text
     old = m.group(1) if m else ""; ref = ok_num(ref, True) or (float(old.replace(",", "")) if m else None)   # 標題沒有現價＝K 線來源全失敗，直接用 Chainlink
     try:
         r = subprocess.run([sys.executable, os.path.join(HERE, "chainlink_price.py")] + ([str(ref)] if ref else []), cwd=HERE, capture_output=True, text=True, timeout=60)
@@ -426,12 +447,12 @@ def _drop_section(text, title_pat):
     return re.sub(r"\n*" + re.escape(DIV) + r"\n" + title_pat + r".*?(?=\n\n" + re.escape(DIV) + r"\n|\Z)", "", text, flags=re.S).rstrip()
 
 def report_when_line(when, px):
-    """2026.11.17 07:31 (UTC+8)｜BTC 65,197（2026-12-09 起時區一律寫 (UTC+8)）。px 空＝沒有有效現價，只寫時間。"""
-    return f"{when.strftime('%Y.%m.%d %H:%M')} (UTC+8)" + (f"｜{px}" if px else "")
+    """2026.11.17 07:31｜BTC 65,197（台北時間，2026-12-29 起不寫時區）。px 空＝沒有有效現價，只寫時間。"""
+    return when.strftime("%Y.%m.%d %H:%M") + (f"｜{px}" if px else "")
 
 def sync_forecast_header(fc, text):
     """Copy the summary time/price line onto the forecast header.
-    短線段不再重複現價與時間，預測文只剩標題有時間，所以寫成 MM/DD HH:MM (UTC+8)（packs/runner.py verify_btc 會檢查這個格式）。
+    短線段不再重複現價與時間，預測文只剩標題有時間，所以寫成 MM/DD HH:MM，不寫時區（packs/runner.py verify_btc 會檢查這個格式）。
     摘要標題維持 YYYY.MM.DD，Worker 的更新時間從那裡解析。"""
     if not fc or not text: return fc
     Lsum, Lfc = text.splitlines(), fc.splitlines()
@@ -1102,7 +1123,7 @@ def main():
         a.image = max(glob.glob(os.path.join(HERE, "out/positioning/btc_positioning_overview_*.png")), key=os.path.getmtime)
     mt = re.search(r"(\d{8})_(\d{4,6})", os.path.basename(a.image))
     when = datetime.strptime(mt.group(1) + mt.group(2)[:4], "%Y%m%d%H%M") if mt else datetime.now()
-    if a.text: text = _drop_section(open(a.text).read().strip(), "【Ahr999】")[:4900]   # 外部稿若仍帶這段（2026-12-29 起不發），拿掉
+    if a.text: text = strip_tz(_drop_section(open(a.text).read().strip(), "【Ahr999】"))[:4900]   # 外部稿若仍帶這段（2026-12-29 起不發）或時區，拿掉
     elif j: text = summary(j, when)
     else: sys.exit("need --text or --json (or run without args)")
     text = strip_price_source(apply_chainlink(text, j.get("btc") if j else None))
@@ -1130,7 +1151,7 @@ def main():
     if fc: text = strip_model(text)
     # 最後一層防護：dry-run 與正式發布同一條路。因此變空而移除的段落也記進內部狀態
     had, had_fc = summary_titles(text), [s for s in ("短線", "中期", "長期") if f"【{s}】" in (fc or "")]
-    text, fc = clean_public(text), clean_public(fc)
+    text, fc = strip_tz(clean_public(text)), strip_tz(clean_public(fc))
     now_t = summary_titles(text)
     FORECAST_STATUS["summary_removed"] = [s for s in SUMMARY_SECS if s not in now_t and (s in had or s in summary_gaps(j))]
     cut = [s for s in had_fc if f"【{s}】" not in fc]
@@ -1139,7 +1160,7 @@ def main():
         FORECAST_STATUS["midlong"] = "missing"; _midlong_fail("輸出只有無效值，已移除")
         fc = re.sub(r"\n*【(?:中期|長期)】.*?(?=\n\n【|\Z)", "", fc.rstrip(), flags=re.S) + "\n"
     if had_fc and not any(f"【{s}】" in fc for s in had_fc): fc = ""
-    lead = clean_public(align_levels(lead_text(), lv))
+    lead = strip_tz(clean_public(align_levels(lead_text(), lv)))
     stamp = when.strftime("%Y%m%d_%H%M")
     os.makedirs(os.path.join(HERE, "out/publish"), exist_ok=True)
     big = os.path.join(HERE, f"out/publish/btc_positioning_{stamp}.jpg"); pre = big[:-4] + "_preview.jpg"

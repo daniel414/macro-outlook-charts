@@ -113,6 +113,13 @@ def bootstrap():
 
 
 # ---------- text ----------
+def no_tz(text):
+    """公開文字不寫任何時區（2026-12-29 起）。用 publish_btc.strip_tz；同目錄的副本還沒同步、沒有這個函式時，至少拿掉 (UTC+8)。"""
+    import publish_btc as P
+    f = getattr(P, "strip_tz", None)
+    return f(text) if f else re.sub(r"[ \t]*[（(]UTC[+＋]8[)）]", "", text or "")
+
+
 def ai_lines(prev_summary):
     """AI sentences inside 【散戶 vs 大戶】 of the last bot summary: {'散戶': '散戶：…', '大戶': '大戶：…', '解讀': '解讀：…'}."""
     out = {}
@@ -131,9 +138,9 @@ def summary(j, when, ai):
     def sec(*lines): return ["", DIV, *lines]
     w = g("巨鯨散戶差_okx_4H")
     whale = f"・巨鯨散戶差：OKX {f1(w, 2)}（數字越負，大戶比散戶越偏空）" if w is not None else "・巨鯨散戶差：OKX -"
-    L = ["BTC 持倉數據", f"{when.strftime('%Y.%m.%d %H:%M')} (UTC+8)｜{px}"]
+    L = ["BTC 持倉數據", f"{when.strftime('%Y.%m.%d %H:%M')}｜{px}"]
     if NO_OKX:   # 授權移除 OKX：只放 Gate；【大戶】由 add_rvw 同款 ls_section 補齊
-        L = ["BTC 持倉數據", f"{when.strftime('%Y.%m.%d %H:%M')} (UTC+8)｜{px}"]
+        L = ["BTC 持倉數據", f"{when.strftime('%Y.%m.%d %H:%M')}｜{px}"]
         L += sec("【大戶】", f"・大戶持倉：Gate {pct(g('多空差值_gate_大戶持倉'))}", f"・大戶帳戶：Gate {pct(g('多空差值_gate_大戶帳戶'))}",
                  "・定義：Binance 保證金前 20%；Gate/Bitget 未公開。")
         L += sec("【未平倉量】", "・" + "｜".join(([f"Binance {busd(g('binance_未平倉_usd'))}"] if g("binance_未平倉_usd") is not None else []) + [f"Gate {busd(g('未平倉_gate_usd'))}"]))
@@ -214,10 +221,11 @@ def main():
     ai = ai_lines(cur.get("summary_text")) if ai_ok else {}
     lead = (cur.get("lead_text") or "") if ai_ok else ""
     if lead:
-        import publish_btc as P; lead = P.strip_hl(lead)
-    text = summary(j, when, ai)
+        import publish_btc as P; lead = no_tz(P.strip_hl(lead))
+    text = no_tz(summary(j, when, ai))   # ai 是沿用上一版的句子，可能還帶時區
     import publish_btc as P
-    fc = P.build_forecast(text)   # BTC 走勢預測 (fengge_section.py --forecast); 【交易模型】 moves out of the data message
+    # BTC 走勢預測 (fengge_section.py --forecast); 【交易模型】 moves out of the data message。標題時間與 bot 相同，寫 MM/DD HH:MM
+    fc = no_tz(P.sync_forecast_header(P.build_forecast(text), text))
     if fc: text = P.strip_model(text)
     big, pre = build_images(png, stamp)
     log("built", big, os.path.getsize(big), pre, os.path.getsize(pre), "ai_carry", ai_ok, sorted(ai))

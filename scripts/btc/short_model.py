@@ -247,8 +247,8 @@ def fmt_time(dt: datetime) -> str:
 
 
 def fmt_time_text(dt: datetime) -> str:
-    """對外文案：月/日補零，例如 12/09 06:32 (UTC+8)，不含來源。（UTC+8）是唯一允許的括號，檢查會先排除。"""
-    return f"{dt.month:02d}/{dt.day:02d} {dt.strftime('%H:%M')} (UTC+8)"
+    """對外文案：台北時間，月/日補零，例如 12/09 06:32；不寫時區、不含來源。"""
+    return f"{dt.month:02d}/{dt.day:02d} {dt.strftime('%H:%M')}"
 
 
 def closed_bars(rows: list[dict]) -> list[dict]:
@@ -3060,8 +3060,10 @@ def demo_states(out_dir: Path) -> int:
             (out_dir / f"{name}_support_pressure.txt").write_text(_spt + "\n")
         other = []
         blob = btc + slim + fc
-        if re.search(r"[（(\[]", blob.replace("(UTC+8)", "")):
+        if re.search(r"[（(\[]", blob):
             other.append("出現括號註記")
+        if re.search(r"UTC|GMT|Asia/|[台臺][北灣]時間|香港時間|美東時間|世界協調時間|時區", titled + btc + slim):
+            other.append("出現時區")
         if "劇本：" in blob or blob.lstrip().startswith("短線："):
             other.append("仍有摘要行或劇本行")
         if "數天" in blob or "數週" in blob or "數周" in blob:

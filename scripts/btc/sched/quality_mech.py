@@ -122,7 +122,7 @@ def main():
                   "removed_sections_present": any(x in allt for x in ("OKX", "CryptoQuant", "Hyperliquid", "已移除")),
                   "price_source_text_present": "現價來源" in allt,
                   "short_fallback": "SHORT_FALLBACK" in r.stderr,
-                  "taipei_time_text": "台北時間" in allt}
+                  "timezone_text": bool(re.search(r"UTC|GMT|Asia/|[台臺][北灣]時間|香港時間|美東時間|世界協調時間|時區", allt))}
             m = re.search(r"BTC ([\d,]+)", summ); dr["btc"] = m.group(1) if m else None
             rep["dry_run"] = dr
             if r.returncode != 0: P(f"publish dry-run rc={r.returncode}")
@@ -134,7 +134,7 @@ def main():
             if sgone: P("dry-run 沒有有效數據，這些摘要段落沒有發布：" + "、".join(sgone))
             if gone: P("dry-run 模型失敗，這些段落沒有發布：" + "、".join(gone))
             if dr["removed_sections_present"] or dr["price_source_text_present"]: P("dry-run 出現已移除段落或現價來源")
-            if dr["taipei_time_text"]: P("輸出出現「台北時間」")
+            if dr["timezone_text"]: P("輸出出現時區標示")
         except Exception as e:
             P(f"dry-run 失敗 {e}")
         finally:

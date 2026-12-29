@@ -52,8 +52,22 @@ def common_checks():
 
 BANNED = ["OKX", "CryptoQuant", "CQ", "Hyperliquid", "已移除", "現價來源", "台北時間", "數天", "數週", "鋒哥", "街哥"]
 
-def text_checks(t):
+# /btc 公開文字不寫任何時區（2026-12-29 起）。與 publish_btc.py 的同名常數相同，改一邊要一起改（這裡不能 import 它）
+TZ_LABEL = (r"(?:(?<![A-Za-z])(?:UTC|GMT)(?![A-Za-z])(?:[ \t]?[+\-−–＋－][ \t]?\d{1,2}(?::?\d{2})?(?![\d/])|\d{1,2}(?![\d:/]))?"
+            r"|(?<![A-Za-z])(?:Asia|America|Europe|Etc)/[A-Za-z_]+"
+            r"|(?:[台臺][北灣]|香港|北京|上海|新加坡|東京|日本|韓國|首爾|倫敦|紐約|美[東西中]|美國(?:[東西中]部)?|[東西]部|歐洲|格林威治|世界協調|協調世界|國際標準)(?:標準|夏令|夏季|冬令)?時間"
+            r"|東八區|(?<![A-Za-z])(?:Taipei|Taiwan|Hong Kong|Beijing|New York|Eastern|Pacific) (?:Standard |Daylight )?Time(?![A-Za-z])"
+            r"|(?<![A-Za-z@])(?-i:EST|EDT|PST|PDT|CST|HKT|JST|KST|SGT|BST|CET|CEST)(?![A-Za-z])"
+            r"|(?<=\d:\d\d)[ \t]?\+\d{2}:?\d{2}(?!\d))")
+
+def tz_hits(t):
+    """文字裡的時區標示（含「時區」二字），去重後列出。"""
+    return sorted({m.group(0).strip() for m in re.finditer(TZ_LABEL + "|時區", t, re.I)})
+
+def text_checks(t, btc=False):
+    """btc=True（/btc 與晨報 BTC 段）：另外列出時區標示，(UTC+8) 也照一般括號註記列出。onchain 用預設值，結果不變。"""
     res = {"banned_hits": [b for b in BANNED if b in t]}
+    if btc: res["timezone_hits"] = tz_hits(t)
     body = "\n".join(l for l in t.splitlines() if "UTC+8" not in l or True)
     nums = re.findall(r"\d[\d,]*(?:\.\d+)?", t)
     seen = {}; dups = []
@@ -63,7 +77,7 @@ def text_checks(t):
             seen[k] = seen.get(k, 0) + 1
     dups = sorted(k for k, v in seen.items() if v > 1)
     res["numbers_appearing_more_than_once"] = dups[:20]
-    res["bracket_notes"] = re.findall(r"[（(\[][^）)\]]{1,30}[）)\]]", t.replace("(UTC+8)", ""))[:10]
+    res["bracket_notes"] = re.findall(r"[（(\[][^）)\]]{1,30}[）)\]]", t if btc else t.replace("(UTC+8)", ""))[:10]
     res["chars"] = len(t)
     return res
 
@@ -103,7 +117,7 @@ def prepare_btc(d, scratch):
     sm = jl(os.path.join(ROOT, "short_model.json"))
     pk["short_model_state"] = jl(os.path.join(st or os.path.join(ROOT, "state/short_model"), "short_model_state.json"))
     pk["onchain_state"] = jl(os.path.join(ROOT, "onchain/onchain_state.json"))
-    pk["checks_draft"] = {"summary": text_checks(pk["draft_summary"]), "forecast": text_checks(pk["draft_forecast"])}
+    pk["checks_draft"] = {"summary": text_checks(pk["draft_summary"], btc=True), "forecast": text_checks(pk["draft_forecast"], btc=True)}
     return pk
 
 def prepare_onchain(d, scratch):
@@ -156,6 +170,9 @@ def prepare_btc2(d, scratch):
     rc3, so3, se3 = sh([PY_, "publish_btc.py", "--dry-run"], timeout=900)
     pk["btc_summary_draft"] = rd(os.path.join(ROOT, "out/publish/summary_send.txt"))
     pk["btc_forecast_draft"] = rd(os.path.join(ROOT, "out/publish/forecast_send.txt"))
+    drafts = {"report_slim": pk["report_slim.txt"], "report_btc": pk["report_btc.txt"], "midlong": pk["midlong_forecast"],
+              "summary": pk["btc_summary_draft"], "forecast": pk["btc_forecast_draft"]}
+    pk["checks_draft"] = {k: text_checks(v, btc=True) for k, v in drafts.items() if v}
     pk["previous_btc_md"] = rd(MR)
     pk["onchain_state"] = jl(os.path.join(ROOT, "onchain/onchain_state.json"))
     return pk
@@ -206,7 +223,9 @@ def verify_btc(text_summary, text_fc, gone=(), gone_summary=()):
         if b in allt: probs.append(f"出現禁用字 {b}")
     bad = sorted(set(BAD_VALUE.findall(allt)))
     if bad: probs.append("出現無效值 " + "、".join(bad))
-    if not re.search(r"\d{2}/\d{2} \d{2}:\d{2} \(UTC\+8\)", allt): probs.append("時間格式不是 MM/DD HH:MM (UTC+8)")
+    if not re.search(r"(?<![\d/])\d{2}/\d{2} \d{2}:\d{2}(?![\d:])", allt): probs.append("時間格式不是 MM/DD HH:MM")
+    tz = tz_hits(text_summary + "\n" + text_fc)
+    if tz: probs.append("不得出現時區 " + "、".join(tz))
     return probs
 
 def forecast_state(run_id):
