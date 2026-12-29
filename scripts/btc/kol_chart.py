@@ -53,6 +53,46 @@ LABEL_MAP = [("短線／中期", "短中"), ("短線/中期", "短中"), ("短�
              ("長期：", "長："), ("短中期", "短中"), ("高週期", "HTF")]
 
 
+# 圖上不寫任何時區（2026-12-29 起）。TZ_LABEL 到 strip_tz_kol 與 publish_btc.py 相同，改一處要一起改（這裡不能 import 它）
+TZ_LABEL = (r"(?:(?<![A-Za-z])(?:UTC|GMT)(?![A-Za-z])(?:[ \t]?[+\-−–＋－][ \t]?\d{1,2}(?::?\d{2})?(?![\d/])|\d{1,2}(?![\d:/]))?"
+            r"|(?<![A-Za-z])(?:Asia|America|Europe|Etc)/[A-Za-z_]+"
+            r"|(?:[台臺][北灣]|香港|北京|上海|新加坡|東京|日本|韓國|首爾|倫敦|紐約|美[東西中]|美國(?:[東西中]部)?|[東西]部|歐洲|格林威治|世界協調|協調世界|國際標準)(?:標準|夏令|夏季|冬令)?時間"
+            r"|東八區|(?<![A-Za-z])(?:Taipei|Taiwan|Hong Kong|Beijing|New York|Eastern|Pacific) (?:Standard |Daylight )?Time(?![A-Za-z])"
+            r"|(?<![A-Za-z@])(?-i:EST|EDT|PST|PDT|CST|HKT|JST|KST|SGT|BST|CET|CEST)(?![A-Za-z])"
+            r"|(?<=\d:\d\d)[ \t]?\+\d{2}:?\d{2}(?!\d))")
+_TZ_ITEM = r"(?:時區[ \t]*[：:]?[ \t]*)?" + TZ_LABEL
+_TZ_ANY = r"(?:[（(\[][ \t]*" + _TZ_ITEM + r"(?:[ \t,，、/／]*" + _TZ_ITEM + r")*[ \t]*[）)\]]|" + _TZ_ITEM + ")"
+_TZ_STRIP = re.compile(r"[ \t]*" + _TZ_ANY + r"(?:[ \t]*" + _TZ_ANY + r")*[ \t]*", re.I)
+_KOL_HANDLE = re.compile(r"@[A-Za-z0-9_]+|[A-Za-z0-9]*_[A-Za-z0-9_]*")
+
+
+def strip_tz(text):
+    """拿掉時區標示，時間本身不動。前後接得上時最多留一個空格，不留行尾空白或雙空格；沒有時區時原文一字不動。"""
+    def gap(m):
+        a, b = m.string[:m.start()][-1:], m.string[m.end():][:1]
+        if not (a.isalnum() or a in tuple("）)】%")) or not (b.isalnum() or b in tuple("（(+-−$@")): return ""
+        spaced = m.group(0)[0] in " \t" or m.group(0)[-1] in " \t"
+        return " " if spaced or (a.isascii() and b.isascii()) else ""
+    return _TZ_STRIP.sub(gap, text) if text else text
+
+
+def strip_tz_kol(text):
+    """strip_tz，但帳號原樣保留。"""
+    held = []
+    def hold(m):
+        if not re.search(TZ_LABEL, m.group(0), re.I): return m.group(0)
+        held.append(m.group(0)); return f"@\ue000{len(held) - 1}\ue001"
+    t = strip_tz(_KOL_HANDLE.sub(hold, text or ""))
+    return re.sub("@\ue000(\\d+)\ue001", lambda m: held[int(m.group(1))], t)
+
+
+def no_tz(x, key=""):
+    """分析師資料（latest_view／latest_slim）進版面前先拿掉內文夾帶的時區；帳號欄位與檔案本身不動。"""
+    if isinstance(x, dict): return {k: no_tz(v, k) for k, v in x.items()}
+    if isinstance(x, list): return [no_tz(v, key) for v in x]
+    return strip_tz_kol(x) if isinstance(x, str) and key != "handle" else x
+
+
 def fs(n):
     return max(12, int(round(n * SCALE)))
 
@@ -299,7 +339,7 @@ def render_page(v, rows, out, page_i, page_n, show_summary, layout_violations):
         title = "分析師觀點" + (f"（{page_i}/{page_n}）" if page_n > 1 else "")
         bb = put(d, (left, y), title, F(fs(84), True), TH["title"], label="title")
         y = bb[3] + GAP_LINE
-        bb = put(d, (left, y), f"更新 {ts} UTC+8", F(fs(46)), TH["muted"], label="ts")
+        bb = put(d, (left, y), f"更新 {ts}", F(fs(46)), TH["muted"], label="ts")
         y = bb[3] + 36
 
         if show_summary:
@@ -422,7 +462,7 @@ def split_rows(rows, n_pages):
 
 
 def render_all(v, out_prefix):
-    v = condense_view(v)
+    v = condense_view(no_tz(v))
     order = {"偏多": 0, "偏空": 1, "中性": 2, "未談BTC": 3}
     rows = sorted(v["accounts"], key=lambda a: order.get(a.get("stance"), 9))
     layout_violations = []
@@ -687,12 +727,13 @@ def auto_divergence(v):
 
 
 def build_model(v, use_slim=True):
+    v = no_tz(v)
     ref = _vdate(v)
     warnings = []
     slim = None
     if use_slim and os.path.isfile(SLIM_PATH):
         try:
-            slim = json.load(open(SLIM_PATH, encoding="utf-8"))
+            slim = no_tz(json.load(open(SLIM_PATH, encoding="utf-8")))
             if slim.get("as_of", "")[:16] != v["updated_at"][:16]:
                 warnings.append(f"slim_stale:{slim.get('as_of')}!={v['updated_at']}")
                 slim = None
@@ -832,9 +873,9 @@ def render_slim_page(m, kind, out, page_i, page_n, max_points, viol):
     bb = put(d, (left, y), f"分析師觀點（{page_i}/{page_n}）", F(fs(84), True), TH["title"], label="title")
     y = bb[3] + GAP_LINE
     if kind == "overview" and m.get("page1_summary"):
-        ts_txt = f"更新 {ts:%m/%d} {ts:%H:%M} (UTC+8)　{tag}"
+        ts_txt = f"更新 {ts:%m/%d} {ts:%H:%M}　{tag}"
     else:
-        ts_txt = f"更新 {ts:%m/%d} {ts:%H:%M} (UTC+8)　{tag}"
+        ts_txt = f"更新 {ts:%m/%d} {ts:%H:%M}　{tag}"
     bb = put(d, (left, y), ts_txt, F(fs(46)), TH["muted"], label="ts")
     y = bb[3] + 36
 

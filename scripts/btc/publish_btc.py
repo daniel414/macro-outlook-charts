@@ -177,7 +177,7 @@ def drop_empty_sections(text):
         elif out and out[-1] == DIV: out.pop()
         i = k
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).rstrip()
-# /btc 公開文字不寫任何時區（2026-12-29 起）。TZ_LABEL 與 packs/runner.py 的同名常數相同，改一邊要一起改。/btckol 不套用
+# /btc 與 /btckol 公開文字不寫任何時區（2026-12-29 起）。TZ_LABEL 與 packs/runner.py、kol_chart.py 的同名常數相同，改一處要一起改
 TZ_LABEL = (r"(?:(?<![A-Za-z])(?:UTC|GMT)(?![A-Za-z])(?:[ \t]?[+\-−–＋－][ \t]?\d{1,2}(?::?\d{2})?(?![\d/])|\d{1,2}(?![\d:/]))?"
             r"|(?<![A-Za-z])(?:Asia|America|Europe|Etc)/[A-Za-z_]+"
             r"|(?:[台臺][北灣]|香港|北京|上海|新加坡|東京|日本|韓國|首爾|倫敦|紐約|美[東西中]|美國(?:[東西中]部)?|[東西]部|歐洲|格林威治|世界協調|協調世界|國際標準)(?:標準|夏令|夏季|冬令)?時間"
@@ -195,6 +195,27 @@ def strip_tz(text):
         spaced = m.group(0)[0] in " \t" or m.group(0)[-1] in " \t"
         return " " if spaced or (a.isascii() and b.isascii()) else ""
     return _TZ_STRIP.sub(gap, text) if text else text
+# /btckol 專用：分析師帳號（@帳號，或含底線的代號）裡剛好有 UTC、EST 這類字樣時不算時區。kol_chart.py 有相同的一份
+_KOL_HANDLE = re.compile(r"@[A-Za-z0-9_]+|[A-Za-z0-9]*_[A-Za-z0-9_]*")
+def strip_tz_kol(text):
+    """strip_tz，但帳號原樣保留。"""
+    held = []
+    def hold(m):
+        if not re.search(TZ_LABEL, m.group(0), re.I): return m.group(0)
+        held.append(m.group(0)); return f"@\ue000{len(held) - 1}\ue001"
+    t = strip_tz(_KOL_HANDLE.sub(hold, text or ""))
+    return re.sub("@\ue000(\\d+)\ue001", lambda m: held[int(m.group(1))], t)
+KOL_WHEN = re.compile(r"(?:更新 \d{2}/\d{2}|\d{4}\.\d{2}\.\d{2}) \d{2}:\d{2}(?:｜BTC [\d,]+)?")
+def verify_kol(t):
+    """/btckol 文字檢查，回傳問題清單。只看時區標示與第二行的時間格式；分析師帳號與內文單獨出現的「時區」二字不擋。"""
+    L = t.splitlines()
+    tz = sorted({m.group(0).strip() for m in re.finditer(TZ_LABEL, _KOL_HANDLE.sub(lambda m: "@" if re.search(TZ_LABEL, m.group(0), re.I) else m.group(0), t), re.I)})
+    return (["不得出現時區 " + "、".join(tz)] if tz else []) + ([] if len(L) > 1 and KOL_WHEN.fullmatch(L[1]) else ["第二行時間格式不對"])
+def kol_public(t):
+    """/btckol 文字的最後一關，--kol-text、dry-run 與正式發布都經過：拿掉時區再檢查，不合格就不發（保留上一版 kol_latest）。"""
+    t = strip_tz_kol(t); probs = verify_kol(t)
+    if probs: raise RuntimeError("kol text blocked: " + "；".join(probs))
+    return t
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u20E3]")
 def bdate(s):
     m = re.match(r"\d{4}-(\d\d)-(\d\d) (\d\d:\d\d)", s or "")
@@ -214,7 +235,7 @@ def apply_chainlink(text, ref=None):
     else keep the existing (exchange kline) price. Source label stays in log/json only, not in user-facing text."""
     L = text.splitlines()
     m = re.search(r"｜BTC ([\d,]+(?:\.\d+)?)", L[1]) if len(L) > 1 else None
-    # 沒有現價的標題：/btc 是「YYYY.MM.DD HH:MM」；結尾帶 (UTC+8) 的是 /btckol 與舊稿格式，保留相容
+    # 沒有現價的標題：「YYYY.MM.DD HH:MM」；結尾帶 (UTC+8) 的是 2026-12-29 以前的舊稿格式，保留相容
     if not m and not (len(L) > 1 and (WHEN_ONLY.fullmatch(L[1]) or L[1].endswith("(UTC+8)"))): return text
     old = m.group(1) if m else ""; ref = ok_num(ref, True) or (float(old.replace(",", "")) if m else None)   # 標題沒有現價＝K 線來源全失敗，直接用 Chainlink
     try:
@@ -354,7 +375,7 @@ def kol_text_slim(m):
             print("kol price skipped:", type(e).__name__, file=sys.stderr)
     c = m["counts"]
     p1s = bool(m.get("page1_summary"))
-    tline = f"更新 {ts:%m/%d} {ts:%H:%M} (UTC+8){px}" if p1s else f"{ts:%Y.%m.%d} {ts:%H:%M} (UTC+8){px}"
+    tline = f"更新 {ts:%m/%d} {ts:%H:%M}{px}" if p1s else f"{ts:%Y.%m.%d} {ts:%H:%M}{px}"
     L = ["BTC 分析師觀點", tline, "", KOL_DIV, "【整體立場】",
          f"・看多 {c['偏多']}｜中性 {c['中性']}｜看空 {c['偏空']}，本期 {m['n_talk']} 位談到 BTC"]
     if p1s and m.get("overview"):   # 2026-12-09 新版：共同價位與主要分歧改為整體總結（與第一頁一致）
@@ -391,7 +412,7 @@ def kol_text():
         return ""
     m = kol_model()
     if m and m.get("enabled"):
-        return kol_text_slim(m)
+        return kol_public(kol_text_slim(m))
     ts = datetime.strptime(d["updated_at"][:16], "%Y-%m-%d %H:%M").strftime("%Y.%m.%d %H:%M")
     st = lambda a: "未談BTC" if _quiet(a) else a.get("stance")
     n = lambda s: sum(1 for a in acc if st(a) == s)
@@ -403,7 +424,7 @@ def kol_text():
             if b: px = f"｜BTC {b:,.0f}"
     except Exception:
         px = ""
-    L = ["BTC 分析師觀點", f"{ts} (UTC+8){px}", "", KOL_DIV, "【整體立場】",
+    L = ["BTC 分析師觀點", f"{ts}{px}", "", KOL_DIV, "【整體立場】",
          f"・看多 {n('偏多')}｜中性 {n('中性')}｜看空 {n('偏空')}｜未談 {n('未談BTC')}"]
     if d.get("summary"): L.append("・" + xh(kfmt(d["summary"]).strip()))
     if d.get("common_levels"):
@@ -424,7 +445,7 @@ def kol_text():
         if cq.startswith("【CryptoQuant"): L += ["", KOL_DIV] + cq.splitlines()
     except Exception as e: print("cq kol skipped:", e, file=sys.stderr)
     L += ["", "僅整理公開觀點，非投資建議"]
-    return EMOJI.sub("", "\n".join(L))[:4900]
+    return kol_public(EMOJI.sub("", "\n".join(L)))[:4900]
 def summary_opts():
     """Persistent switches for /btc 持倉摘要. Defaults follow the 11/17 cuts; file can flip a flag back."""
     d = {"omit_retail": True, "omit_bitfinex": True, "omit_consensus": True,

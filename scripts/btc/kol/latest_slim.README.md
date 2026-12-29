@@ -26,12 +26,12 @@
 - 開啟時：第一頁「共同價位」區塊換成「整體總結」＋overview，且不再另外畫「主要分歧」（內容併入總結，避免同一價位重複出現）。overview 空白時整組圖不出（no_overview）。
 - 關閉時：第一頁照舊畫共同價位與主要分歧，輸出與改版前完全相同。
 - 預覽：`KOL_PAGE1_SUMMARY=1 .venv/bin/python kol_chart.py --layout slim --out-prefix <路徑前綴>`
-- 補充（2026-12-09 14:2x，Manager 看過預覽後決定）：開關打開時，第一頁時間寫「更新 12/09 14:13 (UTC+8)」，不寫「台北時間」；第一頁頁尾改成「4dan.app · 整理分析師近期談到 BTC 的重點 · 1/3」（拿掉人數），上方「本期談到 BTC 共 19 位」保留；「主要分歧」不另外畫，併入總結。第二、三頁時間與頁尾照舊。
-- /btckol 文字版（publish_btc.py 的 kol_text）：讀同一個開關。打開時把【共同關注價位】與【主要分歧】換成【整體總結】＋overview，時間同樣寫「更新 12/09 14:13 (UTC+8)」；關閉時文字版完全照舊。只看文字不發布：`python3 publish_btc.py --kol-text`（可加 KOL_PAGE1_SUMMARY=1 預覽新版）。
+- 補充（2026-12-09 14:2x，Manager 看過預覽後決定）：開關打開時，第一頁時間寫「更新 12/09 14:13」，不寫任何時區；第一頁頁尾改成「4dan.app · 整理分析師近期談到 BTC 的重點 · 1/3」（拿掉人數），上方「本期談到 BTC 共 19 位」保留；「主要分歧」不另外畫，併入總結。第二、三頁時間與頁尾照舊。
+- /btckol 文字版（publish_btc.py 的 kol_text）：讀同一個開關。打開時把【共同關注價位】與【主要分歧】換成【整體總結】＋overview，時間同樣寫「更新 12/09 14:13」；關閉時文字版完全照舊。只看文字不發布：`python3 publish_btc.py --kol-text`（可加 KOL_PAGE1_SUMMARY=1 預覽新版）。
 
 ## overview_text：文字版整體總結（2026-12-09，Manager 轉 Daniel）
 - 新欄位 `overview_text`：內容和 `overview` 同一個總結，但不得含任何阿拉伯數字（價位、人數、百分比都不寫），例如「有人等更低價再接，也有人看反彈有限」。價位只留在各分析師自己那一行。
 - 圖片第一頁繼續用有數字的 `overview`；/btckol 文字版（publish_btc.py kol_text）優先用 `overview_text`，缺才退回 `overview` 並印 WARN。
 - 若 `overview_text` 含任何數字，文字版不會產出（kol slim text blocked），圖片不受影響。
 - overview_text 也會進 banned_hits 檢查（OKX、CryptoQuant、CQ、Hyperliquid、距離、網址、數天、數週、已移除分析師名稱等）。
-- 時間寫法：所有 LINE 輸出一律把時區寫在時間後面，格式為 (UTC+8)，例如「更新 12/09 14:13 (UTC+8)」，不再寫「台北時間」。
+- 時間寫法（2026-12-29 起，Daniel 12/16 規則）：所有 LINE 輸出都不寫時區，只寫時間，例如「更新 12/09 14:13」；(UTC+8)、GMT、台北時間等都不寫。時間仍以台北時間為準。line、points、overview、overview_text 也不要夾帶時區；若有，kol_chart.py 與 publish_btc.py 會自動拿掉，/btckol 文字發布前由 verify_kol 再檢查一次，仍有時區就不發。

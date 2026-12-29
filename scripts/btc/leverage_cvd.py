@@ -897,7 +897,7 @@ def build_chart(days: float = 10.0, out: Optional[str] = None, dpi: float = 140)
         # Header — no overlap with panel titles
         fig.text(0.08, 0.975, "槓桿與買賣力道", fontsize=20, fontweight="bold",
                  color=TH["title"], va="top")
-        fig.text(0.90, 0.975, f"{nowt:%Y/%m/%d %H:%M} UTC+8", fontsize=12, color=TH["muted"], ha="right", va="top")
+        fig.text(0.90, 0.975, f"{nowt:%Y/%m/%d %H:%M}", fontsize=12, color=TH["muted"], ha="right", va="top")
         fig.text(
             0.08, 0.945,
             f"1H · {days:g}天 · 圖層：價→OI合計K→CVD合計→費率OI加權 · 配色：合約藍/現貨金 · 非fapi",
