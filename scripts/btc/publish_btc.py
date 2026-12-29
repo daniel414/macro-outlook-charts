@@ -514,22 +514,31 @@ def _short_model_state():
     """短線狀態檔目錄：不放 out/（換機時 out、build、dist 會被清掉）。2026-11-30 R93 起。"""
     return os.path.join(HERE, "state", "short_model")
 
-# 這次執行短線模型的結果：ok=False 時發布會沿用舊短線段，必須寫 log、在輸出標記（不能默默發出去）
-SHORT_RUN = {"ok": None, "reason": "", "warns": [], "fallback": ""}
+# 這次執行兩個模型的結果。ok=False 時該段這次不發布（不沿用舊檔，也不留 fengge 的同名段落），原因寫 log 與內部狀態
+SHORT_RUN = {"ok": None, "reason": "", "warns": [], "levels_ok": False}
+MIDLONG_RUN = {"ok": None, "reason": ""}
 SHORT_FALLBACK_LOG = os.path.join(HERE, "logs", "short_fallback.log")
 def _short_fail(reason):
     SHORT_RUN.update(ok=False, reason=(reason or "").strip()[-300:])
-def short_fallback_note(sp_path):
-    """沿用舊段時的說明：舊段是哪個時間產生的、為什麼沒更新。"""
-    if os.path.isfile(sp_path):
-        age = datetime.fromtimestamp(os.path.getmtime(sp_path)).strftime("%Y-%m-%d %H:%M")
-        return f"短線模型這次失敗，發布沿用 {age} 產生的舊短線段；原因：{SHORT_RUN['reason'] or '未知'}"
-    return f"短線模型這次失敗，也沒有舊的短線段檔，沿用預測文原本的短線段；原因：{SHORT_RUN['reason'] or '未知'}"
+def _midlong_fail(reason):
+    MIDLONG_RUN.update(ok=False, reason=(reason or "").strip()[-300:])
+def _mtime(path):
+    try: return os.stat(path).st_mtime_ns
+    except OSError: return None
+def fresh_section(path, before, title):
+    """模型輸出檔在這次執行有重寫，且以 title 開頭、後面有內容，才算本次產出。before＝執行前的 _mtime。"""
+    if _mtime(path) in (None, before): return False
+    try: t = open(path, encoding="utf-8").read().strip()
+    except (OSError, UnicodeDecodeError): return False
+    return t.startswith(title) and bool(t[len(title):].strip())
 def report_short_status(stamp, dry):
-    """把短線 WARN 與沿用舊段印到 stdout 並寫 log；沒事就不輸出。"""
+    """把短線 WARN 與這次不發布的段落印到 stdout 並寫 log；沒事就不輸出。
+    SHORT_FALLBACK 這個標記沿用舊名（packs、quality_mech、routine 都認它），意思已改成「短線段這次不發布」。"""
     lines = [f"SHORT_WARN {w}" for w in SHORT_RUN["warns"]]
-    if SHORT_RUN["fallback"]:
-        lines.append("SHORT_FALLBACK " + SHORT_RUN["fallback"])
+    if SHORT_RUN["ok"] is False:
+        lines.append(f"SHORT_FALLBACK 短線模型這次失敗，不發布【短線】段；原因：{SHORT_RUN['reason'] or '未知'}")
+    if MIDLONG_RUN["ok"] is False:
+        lines.append(f"MIDLONG_MISSING 中長期模型這次失敗，不發布【中期】【長期】段；原因：{MIDLONG_RUN['reason'] or '未知'}")
     if not lines:
         return
     for ln in lines:
@@ -558,6 +567,8 @@ def run_short_model(price=None, when=None):
     if when is not None:
         ts = when.strftime("%Y-%m-%d %H:%M") if hasattr(when, "strftime") else str(when)
         cmd += ["--when", ts]
+    fp, lp = os.path.join(out, "forecast_short.txt"), os.path.join(out, "levels.json")
+    before, lv_before = _mtime(fp), _mtime(lp)
     try:
         r = subprocess.run(cmd, cwd=HERE,
                            capture_output=True, text=True, timeout=90)
@@ -568,7 +579,11 @@ def run_short_model(price=None, when=None):
             print("short_model failed:", (r.stderr or r.stdout or "")[-500:], file=sys.stderr)
             _short_fail(f"exit {r.returncode}：" + " ".join(ln for ln in (r.stderr or r.stdout or "").splitlines() if "WARN short_model:" not in ln)[-250:])
             return None
-        SHORT_RUN.update(ok=True, reason="")
+        if not fresh_section(fp, before, "【短線】"):
+            print("short_model failed: no forecast_short.txt from this run", file=sys.stderr)
+            _short_fail("exit 0，但沒有本次的 forecast_short.txt")
+            return None
+        SHORT_RUN.update(ok=True, reason="", levels_ok=_mtime(lp) not in (None, lv_before))
         return out
     except Exception as e:
         print("short_model skipped:", e, file=sys.stderr)
@@ -613,12 +628,14 @@ def run_midlong_model(price=None):
     script = _midlong_model_script()
     if not script:
         print("midlong_model skipped: script not found", file=sys.stderr)
+        _midlong_fail("找不到 midlong_model.py")
         return None
     out = _midlong_model_out()
     os.makedirs(out, exist_ok=True)
     cmd = [sys.executable, script, "--out", out]
     if price is not None:
         cmd += ["--price", str(price)]
+    fp = os.path.join(out, "forecast_midlong.txt"); before = _mtime(fp)
     try:
         r = subprocess.run(cmd, cwd=HERE,
                            capture_output=True, text=True, timeout=90)
@@ -626,25 +643,33 @@ def run_midlong_model(price=None):
             print(r.stderr.rstrip(), file=sys.stderr)
         if r.returncode != 0:
             print("midlong_model failed:", (r.stderr or r.stdout or "")[-500:], file=sys.stderr)
+            _midlong_fail(f"exit {r.returncode}：" + " ".join((r.stderr or r.stdout or "").splitlines())[-250:])
             return None
+        if not fresh_section(fp, before, "【中期】"):
+            print("midlong_model failed: no forecast_midlong.txt from this run", file=sys.stderr)
+            _midlong_fail("exit 0，但沒有本次的 forecast_midlong.txt")
+            return None
+        MIDLONG_RUN.update(ok=True, reason="")
         return out
     except Exception as e:
         print("midlong_model skipped:", e, file=sys.stderr)
+        _midlong_fail(f"{type(e).__name__}: {e}")
         return None
 
 def fetch_levels(price=None, when=None, reuse=False):
     """short_model.py --levels first (script, never import); fall back to fengge_section.py --levels.
-    reuse=True：直接讀剛剛 run_short_model 寫好的 levels.json，不再重跑。"""
+    reuse=True：直接讀剛剛 run_short_model 寫好的 levels.json，不再重跑。
+    levels.json 會進摘要與短文的短線方向、支撐壓力，所以只用本次產出的；短線模型這次失敗就不讀舊檔、也不重跑，改用 fengge 這次現算的價位。"""
     outdir = _short_model_out()
     lv_path = os.path.join(outdir, "levels.json")
-    if reuse and os.path.isfile(lv_path):
+    if reuse and SHORT_RUN["ok"] and SHORT_RUN["levels_ok"]:
         try:
             return json.loads(open(lv_path, encoding="utf-8").read())
         except Exception:
             pass
     try:
         script = _short_model_script()
-        if script:
+        if script and SHORT_RUN["ok"] is not False:
             cmd = [sys.executable, script, "--levels", "--out", outdir, "--state-dir", _short_model_state()]
             if price is not None:
                 cmd += ["--price", str(price)]
@@ -654,13 +679,10 @@ def fetch_levels(price=None, when=None, reuse=False):
             out = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=90)
             if out.stderr:
                 print(out.stderr.rstrip(), file=sys.stderr)
-            text = (out.stdout or "").strip()
+            text = (out.stdout or "").strip() if out.returncode == 0 else ""
             for ln in reversed(text.splitlines()):
                 if ln.startswith("{"):
                     return json.loads(ln)
-            lv_path = os.path.join(outdir, "levels.json")
-            if os.path.isfile(lv_path):
-                return json.loads(open(lv_path).read())
     except Exception as e:
         print("short_model levels skipped:", e, file=sys.stderr)
     try:
@@ -710,12 +732,12 @@ def strip_model(text):
     """Drop 【交易模型】 from the data message (it now lives in forecast_text)."""
     return re.sub(MODEL_RE, "", text, flags=re.S).rstrip()
 FORECAST_STATUS_FILE = os.path.join(HERE, "out/publish/forecast_status.json")
-# 本次預測各段的內部狀態（不進公開文字）。run_id 由 packs/runner.py 以環境變數傳入，用來確認狀態檔是同一次執行寫的
+# 本次預測各段的內部狀態（不進公開文字）：ok＝模型本次產出；missing＝模型失敗，該段已移除；midlong=off＝MIDLONG_VOICE 刻意關閉。run_id 由 packs/runner.py 以環境變數傳入，用來確認狀態檔是同一次執行寫的
 FORECAST_STATUS = {"fengge": "missing", "fengge_error": "", "spot_kline": {}, "short": "missing", "midlong": "missing"}
 def write_forecast_status(stamp, dry, fc):
     st = dict(FORECAST_STATUS, run_id=os.environ.get("BTC_PUBLISH_RUN_ID", ""), stamp=stamp, dry_run=bool(dry),
-              written_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-              result="failed" if not fc else "ok" if FORECAST_STATUS["fengge"] == "ok" else "partial")
+              written_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), short_error=SHORT_RUN["reason"], midlong_error=MIDLONG_RUN["reason"],
+              result="failed" if not fc else "partial" if "missing" in [FORECAST_STATUS[k] for k in ("fengge", "short", "midlong")] else "ok")
     try:
         tmp = FORECAST_STATUS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh: json.dump(st, fh, ensure_ascii=False, indent=1)
@@ -724,20 +746,30 @@ def write_forecast_status(stamp, dry, fc):
     print("FORECAST_STATUS", json.dumps(st, ensure_ascii=False), file=sys.stderr)
     return st
 PARTIAL_MSG = "預測部分缺漏：fengge 交易模型沒有產出，已用短線與中長期模型照常發布"
+def partial_msgs(st):
+    """每個缺漏的部分各一則告警。告警以訊息全文去重，所以不同段落的缺漏會分開留存，不會互相蓋掉。"""
+    out = []
+    if st.get("short") == "missing": out.append("預測部分缺漏：短線模型失敗，這次沒有發布【短線】段")
+    if st.get("midlong") == "missing": out.append("預測部分缺漏：中長期模型失敗，這次沒有發布【中期】【長期】段")
+    if st.get("fengge") == "missing": out.append("預測部分缺漏：fengge 交易模型沒有產出" if out else PARTIAL_MSG)
+    return out
 def alert_partial(st, dry, alerts_path=None, flag_path=None):
     """部分缺漏寫進 state/mech_alerts.json（沿用 sched/mech_jobs.py add_alert）；dry-run 只印 stderr。任何失敗都不擋發布。"""
     if st.get("result") != "partial": return
-    detail = {k: st.get(k) for k in ("stamp", "fengge_error", "short", "midlong")}
+    detail = {k: st.get(k) for k in ("stamp", "fengge", "fengge_error", "short", "short_error", "midlong", "midlong_error")}
+    msgs = partial_msgs(st)
     if dry:
-        print("ALERT_DRY_RUN [btc_forecast]", PARTIAL_MSG, json.dumps(detail, ensure_ascii=False), file=sys.stderr); return
+        for msg in msgs: print("ALERT_DRY_RUN [btc_forecast]", msg, json.dumps(detail, ensure_ascii=False), file=sys.stderr)
+        return
     try:
         import importlib.util
         sp = importlib.util.spec_from_file_location("mech_jobs", os.path.join(HERE, "sched", "mech_jobs.py"))
         mj = importlib.util.module_from_spec(sp); sp.loader.exec_module(mj)
         # 明確給路徑：mech_jobs 的預設路徑寫死正式目錄
-        mj.add_alert("btc_forecast", PARTIAL_MSG, detail, alerts_path or os.path.join(HERE, "state", "mech_alerts.json"),
-                     flag_path or os.path.join(HERE, "state", "mech_alerts.flag"))
-        print("ALERT_WRITTEN [btc_forecast]", PARTIAL_MSG, file=sys.stderr)
+        for msg in msgs:
+            mj.add_alert("btc_forecast", msg, detail, alerts_path or os.path.join(HERE, "state", "mech_alerts.json"),
+                         flag_path or os.path.join(HERE, "state", "mech_alerts.flag"))
+            print("ALERT_WRITTEN [btc_forecast]", msg, file=sys.stderr)
     except Exception as e: print("WARN partial alert failed:", type(e).__name__, e, file=sys.stderr)
 def run_fengge_forecast(price_txt):
     """fengge_section.py --forecast-compact；失敗回 ""，原因與 K 線來源記進 FORECAST_STATUS。"""
@@ -756,57 +788,35 @@ def run_fengge_forecast(price_txt):
     FORECAST_STATUS["fengge_error"] = ((r.stderr or "").strip().splitlines() or [f"exit {r.returncode}, empty output"])[-1][-300:]
     return ""
 def build_forecast(text, price=None, when=None):
-    """BTC 走勢預測 (fengge_section.py --forecast, run as a script; Daniel 2026-10-24 16:58). 
-    fengge 失敗時改用骨架（標題＋時間現價行＋短線＋中長期模型段落），內部狀態記 missing；短線與中長期這次也都沒成功才回 ""。
+    """BTC 走勢預測＝標題兩行＋本次由模型產出的段落。標題取自 fengge_section.py；fengge 失敗時用同格式的標題，內部狀態記 missing。
+    【短線】只用 short_model.py、【中期】【長期】只用 midlong_model.py 這次的輸出；哪個模型失敗，那一段連標題都不放（不沿用舊檔，也不用 fengge 的段落代替）。
+    中長期模型被 midlong_voice.json（enabled）或 MIDLONG_VOICE=0 關閉時，維持用 fengge 的【中期】【長期】。三段都沒有就回 ""。
     The time line reuses the summary's timestamp so the Worker footer time is identical.
     price／when 傳給 midlong（與已寫好的 short 段），與標題現價同一份。"""
     try:
-        head = "\n".join(text.splitlines()[:3])
-        m = re.search(r"｜BTC ([\d,]+(?:\.\d+)?)", head)
-        fc = run_fengge_forecast(m.group(1).replace(",", "") if m else None)
-        fengge_ok = bool(fc)
-        if not fengge_ok:   # 骨架：段落標題先放好，下面照原流程用模型段落取代
-            px = m.group(1) if m else f"{price:,.0f}" if price is not None else "-"
-            fc = "BTC 走勢預測\n" + report_when_line(when or datetime.now(), "BTC " + px) + "\n\n【短線】\n\n【中期】\n"
+        m = re.search(r"｜BTC ([\d,]+(?:\.\d+)?)", "\n".join(text.splitlines()[:3]))
+        fengge = run_fengge_forecast(m.group(1).replace(",", "") if m else None)
+        px = m.group(1) if m else f"{price:,.0f}" if price is not None else "-"
+        head = "\n".join(fengge.splitlines()[:2]) if fengge else "BTC 走勢預測\n" + report_when_line(when or datetime.now(), "BTC " + px)
         ts = re.search(r"\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}", text)
-        if ts: fc = re.sub(r"\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}", ts.group(0), fc, count=1)
-        # 走勢預測「短線」改用 short_model.py；中期、長期由 midlong_voice.json（enabled）控制，環境變數可暫時覆蓋
-        short = None
-        sm_out = _short_model_out()
-        sp = os.path.join(sm_out, "forecast_short.txt")
-        if not os.path.isfile(sp) and SHORT_RUN["ok"] is None:
-            run_short_model(price=price, when=when)
-        if SHORT_RUN["ok"] is False:
-            SHORT_RUN["fallback"] = short_fallback_note(sp)
-        if os.path.isfile(sp):
-            short = open(sp).read().strip()
-        if short and short.startswith("【短線】"):
-            fc, n = re.subn(r"【短線】(?:數天)?\n.*?(?=\n【中期】)", short.rstrip() + "\n", fc, count=1, flags=re.S)
-            if n: FORECAST_STATUS["short"] = "ok" if SHORT_RUN["ok"] else "stale"
-            else:
-                print("short_model splice: 找不到【短線】段", file=sys.stderr)
-        else:
-            print("short_model forecast not used; kept previous short section", file=sys.stderr)
-        # 中期、長期：midlong_voice.json enabled 或 MIDLONG_VOICE=1 才改用 midlong_model.py
+        if ts: head = re.sub(r"\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}", ts.group(0), head, count=1)
+        secs = []
+        if SHORT_RUN["ok"] is None: run_short_model(price=price, when=when)
+        if SHORT_RUN["ok"]:
+            secs.append(open(os.path.join(_short_model_out(), "forecast_short.txt"), encoding="utf-8").read().strip())
+            FORECAST_STATUS["short"] = "ok"
         if midlong_voice_on():
             ml_out = run_midlong_model(price=price)
-            mp = os.path.join(ml_out or _midlong_model_out(), "forecast_midlong.txt")
-            midlong = open(mp).read().strip() if os.path.isfile(mp) else ""
-            if midlong.startswith("【中期】"):
-                fc2, n2 = re.subn(r"【中期】\s*.*\Z", midlong.rstrip() + "\n", fc, count=1, flags=re.S)
-                if n2:
-                    fc = fc2; FORECAST_STATUS["midlong"] = "ok" if ml_out else "stale"
-                else:
-                    print("midlong_model splice: 找不到【中期】段", file=sys.stderr)
-            else:
-                print("midlong_model forecast not used; kept previous mid/long section", file=sys.stderr)
-        if not fengge_ok:
-            if "ok" not in (FORECAST_STATUS["short"], FORECAST_STATUS["midlong"]):
-                print("forecast skipped: fengge、短線、中長期這次都沒有可用段落", file=sys.stderr); return ""
-            # 沒被取代的空段落標題拿掉
-            if FORECAST_STATUS["short"] == "missing": fc = fc.replace("【短線】\n\n", "", 1)
-            if FORECAST_STATUS["midlong"] == "missing": fc = re.sub(r"\n*【中期】\s*\Z", "", fc)
-        return fc   # no truncation: split into parts instead (Daniel 2026-10-24 17:38)
+            if ml_out:
+                secs.append(open(os.path.join(ml_out, "forecast_midlong.txt"), encoding="utf-8").read().strip())
+                FORECAST_STATUS["midlong"] = "ok"
+        else:
+            FORECAST_STATUS["midlong"] = "off"
+            kept = re.search(r"【中期】.*", fengge, flags=re.S)
+            if kept: secs.append(kept.group(0).strip())
+        if not secs:
+            print("forecast skipped: 短線、中長期這次都沒有可用段落", file=sys.stderr); return ""
+        return "\n\n".join([head] + secs) + "\n"   # no truncation: split into parts instead (Daniel 2026-10-24 17:38)
     except Exception as e:
         print("forecast skipped:", e, file=sys.stderr); return ""
 LINE_MAX = 4950

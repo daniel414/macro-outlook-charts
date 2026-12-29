@@ -6,7 +6,8 @@
 寫法由同檔 style 控制：v1 為已核准的口語模板，macro 為總經框架劇本模板（環境變數 MIDLONG_STYLE 或 --style 可暫時覆蓋）。
 會議與弱勢窗口日期讀 midlong_calendar.json，不寫死在模板裡。
 
-資料：現貨 K 線（幣安 → OKX → Bitstamp），鏈上既有輸出，總經既有日報／本地檔。
+資料：現貨 K 線一律由共用模組 spot_klines.py 抓（api.binance.com → data-api.binance.vision → OKX BTC-USDT → Bitstamp btcusd），
+鏈上既有輸出，總經既有日報／本地檔。K 線來源名稱只進 stderr 與內部 JSON，不進公開文字。
 總經若缺或過舊，改寫不含數字的定性句，不編造。
 """
 from __future__ import annotations
@@ -17,7 +18,6 @@ import os
 import re
 import statistics
 import sys
-import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -31,21 +31,6 @@ UTC = timezone.utc
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if HERE.name == "scripts" else HERE
 DEFAULT_OUT = ROOT / "out" / "midlong"
-
-BINANCE_SPOT = "https://api.binance.com/api/v3"
-def _lic(key, env):
-    """授權開關（2026-11-26）：btc_summary.json 的 omit_okx／omit_cq，預設關；環境變數 BTC_OMIT_OKX／BTC_OMIT_CQ 可暫時覆蓋。"""
-    v = os.environ.get(env)
-    if v not in (None, ""): return v.strip().lower() in ("1", "true", "yes", "on")
-    _d = os.path.dirname(os.path.abspath(__file__))
-    for p in (os.path.join(_d, "btc_summary.json"), os.path.join(os.path.dirname(_d), "btc_summary.json")):
-        try:
-            if os.path.isfile(p): return bool(json.load(open(p, encoding="utf-8")).get(key, False))
-        except Exception: continue
-    return False
-OKX_CANDLES = "https://www.okx.com/api/v5/market/history-candles"
-BITSTAMP_OHLC = "https://www.bitstamp.net/api/v2/ohlc/btcusd/"
-UA = {"User-Agent": "btc-midlong-model/1.0"}
 
 # 總經數字的新鮮度：日頻（美元、殖利率）超過這個日曆天數就改定性句
 MACRO_DAILY_MAX_AGE = 5
@@ -139,179 +124,68 @@ def last_cross(line, signal) -> tuple[str | None, int | None]:
     return ev if ev else (None, None)
 
 
-def _http_json(url: str, timeout: int = 20) -> Any:
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status}")
-        return json.loads(resp.read().decode())
+# ---------------------------------------------------------------------------
+# K 線（共用模組 spot_klines.py）
+# ---------------------------------------------------------------------------
+# 內部來源名稱沿用；兩個 Binance 站都記 binance_spot，實際站名看 kline_sources
+SOURCE_NAMES = {"binance": "binance_spot", "binance_vision": "binance_spot", "okx": "okx_spot", "bitstamp": "bitstamp_spot"}
+LIMITS = {"1M": 200, "1w": 500, "1d": 1000}   # 月線放最前：Bitstamp 只抓一次完整日線歷史，週線與日線共用
+# 歷史比 LIMITS 短時的最低已收根數：週線 MA200 加上前一週的 MA200；月線 MACD 的 signal 要兩點才能判斷交叉
+FLOOR = {"1w": 201, "1M": 35}
+SOURCE_BUDGET = 25    # 秒／來源；publish_btc.py 只給整支腳本 90 秒
+CACHE_SCHEMA = 2      # 舊版快取的 OKX／Bitstamp 是 UTC+8 切，不沿用
 
 
-def _bar(o_ms, o, h, l, c, vol, c_ms, now_ms) -> dict:
-    return {
-        "open_time": int(o_ms),
-        "open": float(o),
-        "high": float(h),
-        "low": float(l),
-        "close": float(c),
-        "volume": float(vol),
-        "close_time": int(c_ms),
-        "closed": int(c_ms) < now_ms,
-    }
-
-
-def _fetch_binance(interval: str, limit: int, now_ms: int) -> list[dict]:
-    url = f"{BINANCE_SPOT}/klines?symbol=BTCUSDT&interval={interval}&limit={limit}"
-    data = _http_json(url)
-    return [_bar(k[0], k[1], k[2], k[3], k[4], k[5], k[6], now_ms) for k in data]
-
-
-def _fetch_okx(interval: str, limit: int, now_ms: int) -> list[dict]:
-    bar = {"1d": "1D", "1w": "1W", "1M": "1M"}[interval]
-    ms = {"1D": 86400000, "1W": 604800000, "1M": 32 * 86400000}[bar]
-    rows: list[dict] = []
-    after = None
-    remain = max(limit, 1)
-    while remain > 0:
-        batch = min(remain, 100)
-        url = f"{OKX_CANDLES}?instId=BTC-USDT&bar={bar}&limit={batch}"
-        if after:
-            url += f"&after={after}"
-        payload = _http_json(url)
-        data = payload.get("data") or []
-        if not data:
+def _spot_klines():
+    """spot_klines.py 在專案根目錄；從 scripts/ 執行時要往上一層找。"""
+    for d in (HERE, HERE.parent):
+        if (d / "spot_klines.py").is_file():
+            if str(d) not in sys.path:
+                sys.path.append(str(d))
             break
-        chunk = []
-        for k in data:
-            ts = int(k[0])
-            confirm = k[8] if len(k) > 8 else "1"
-            b = _bar(ts, k[1], k[2], k[3], k[4], k[5], ts + ms - 1, now_ms)
-            if bar == "1M":
-                b["closed"] = confirm == "1"
-            chunk.append(b)
-        rows = chunk[::-1] + rows
-        after = int(data[-1][0])
-        remain -= len(data)
-        if len(data) < batch:
-            break
-    # 去重
-    seen, uniq = set(), []
-    for r in rows:
-        if r["open_time"] in seen:
-            continue
-        seen.add(r["open_time"])
-        uniq.append(r)
-    return uniq[-limit:]
+    import spot_klines
+    return spot_klines
 
 
-def _monthly_from_daily(d1: list[dict], now_ms: int) -> list[dict]:
-    buckets: dict[tuple[int, int], list[dict]] = {}
-    for r in d1:
-        dt = datetime.fromtimestamp(r["open_time"] / 1000, TZ)
-        buckets.setdefault((dt.year, dt.month), []).append(r)
-    out = []
-    for (y, m), rows in sorted(buckets.items()):
-        o = rows[0]["open"]
-        h = max(x["high"] for x in rows)
-        lo = min(x["low"] for x in rows)
-        c = rows[-1]["close"]
-        o_ms = rows[0]["open_time"]
-        if m == 12:
-            ny, nm = y + 1, 1
-        else:
-            ny, nm = y, m + 1
-        close_ms = int(datetime(ny, nm, 1, 0, 0, tzinfo=TZ).timestamp() * 1000) - 1
-        out.append(_bar(o_ms, o, h, lo, c, 0, close_ms, now_ms))
-    return out
+def _bar(b: tuple, now_ms: int) -> dict:
+    return {"open_time": b[0], "open": b[1], "high": b[2], "low": b[3], "close": b[4], "volume": b[5],
+            "close_time": b[6], "closed": b[6] < now_ms}
 
 
-def fetch_market(limit_1d=1000, limit_1w=500, limit_1m=200) -> dict:
-    now_ms = int(datetime.now(UTC).timestamp() * 1000)
-    errors = []
-    try:
-        d1 = _fetch_binance("1d", limit_1d, now_ms)
-        w1 = _fetch_binance("1w", limit_1w, now_ms)
-        m1 = _fetch_binance("1M", limit_1m, now_ms)
-        px = d1[-1]["close"]
-        try:
-            t = _http_json(f"{BINANCE_SPOT}/ticker/price?symbol=BTCUSDT")
-            px = float(t["price"])
-        except Exception:
-            pass
-        return {"source": "binance_spot", "klines": {"1d": d1, "1w": w1, "1M": m1},
-                "price": px, "errors": errors, "fetched_at": now_tp().isoformat()}
-    except Exception as e:
-        errors.append(f"binance: {type(e).__name__}: {e}")
-    try:
-        if _lic("omit_okx", "BTC_OMIT_OKX"): raise RuntimeError("omit_okx")
-        d1 = _fetch_okx("1d", limit_1d, now_ms)
-        w1 = _fetch_okx("1w", limit_1w, now_ms)
-        try:
-            m1 = _fetch_okx("1M", limit_1m, now_ms)
-        except Exception:
-            m1 = _monthly_from_daily(d1, now_ms)
-        px = d1[-1]["close"]
-        return {"source": "okx_spot", "klines": {"1d": d1, "1w": w1, "1M": m1},
-                "price": px, "errors": errors, "fetched_at": now_tp().isoformat()}
-    except Exception as e:
-        errors.append(f"okx: {type(e).__name__}: {e}")
-    try:
-        # Bitstamp 沒有週線（step 604800 回 400）也沒有月線：日線往前分頁抓，再合成週線（週一 00:00 UTC 起算，和幣安同切法）與月線
-        def bs_daily(days_needed):
-            rows_by_ts, end = {}, None
-            while len(rows_by_ts) < days_needed:
-                url = f"{BITSTAMP_OHLC}?step=86400&limit=1000" + (f"&end={end}" if end else "")
-                data = (_http_json(url).get("data") or {}).get("ohlc") or []
-                if not data:
-                    break
-                for k in data:
-                    ts = int(k["timestamp"]) * 1000
-                    rows_by_ts[ts] = _bar(ts, k["open"], k["high"], k["low"], k["close"], k["volume"],
-                                          ts + 86400 * 1000 - 1, now_ms)
-                nend = int(data[0]["timestamp"]) - 1
-                if end is not None and nend >= end:
-                    break
-                end = nend
-                if len(data) < 1000:
-                    break
-            return [rows_by_ts[t] for t in sorted(rows_by_ts)]
-        def weekly_from_daily(days):
-            weeks: dict[int, list[dict]] = {}
-            for r in days:
-                d = datetime.fromtimestamp(r["open_time"] / 1000, UTC)
-                wk = int((d - timedelta(days=d.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
-                weeks.setdefault(wk, []).append(r)
-            out = []
-            for wk in sorted(weeks):
-                g = weeks[wk]
-                out.append(_bar(wk, g[0]["open"], max(x["high"] for x in g), min(x["low"] for x in g),
-                                g[-1]["close"], sum(x["volume"] for x in g), wk + 7 * 86400 * 1000 - 1, now_ms))
-            return out
-        full = bs_daily(max(limit_1d, limit_1w * 7, limit_1m * 31))
-        d1 = full[-limit_1d:]
-        w1 = weekly_from_daily(full)[-limit_1w:]
-        m1 = _monthly_from_daily(full, now_ms)[-limit_1m:]
-        return {"source": "bitstamp_spot", "klines": {"1d": d1, "1w": w1, "1M": m1},
-                "price": d1[-1]["close"], "errors": errors, "fetched_at": now_tp().isoformat()}
-    except Exception as e:
-        errors.append(f"bitstamp: {type(e).__name__}: {e}")
-        raise RuntimeError("所有現貨 K 線來源都失敗：" + " | ".join(errors))
+def fetch_market() -> dict:
+    """根數含最後一根未收完的 K 線（closed=False）。現價用日線最後一根的收盤，發布端有傳現價時稍後覆寫。"""
+    sk = _spot_klines()
+    got = sk.get_set({iv: n - 1 for iv, n in LIMITS.items()}, floor=FLOOR, budget=SOURCE_BUDGET)
+    used = {iv: s for iv, s in sk.sources().items() if iv in got}
+    klines = {iv: [_bar(b, now_ms) for b in bars[-LIMITS[iv]:]] for iv, (bars, now_ms) in got.items()}
+    names = {SOURCE_NAMES[s] for s in used.values()}
+    return {"schema": CACHE_SCHEMA, "source": names.pop() if len(names) == 1 else "mixed_spot", "sources": used,
+            "klines": klines, "price": klines["1d"][-1]["close"],
+            "errors": [f"{k}: {v}" for k, v in sk.errors().items()], "fetched_at": now_tp().isoformat()}
 
 
 def load_or_fetch_market(out: Path, no_cache: bool) -> dict:
+    """30 分鐘內的快取直接用；過期就重抓，抓不到就失敗，不拿過期快取代替。
+    失敗注入、重播、錄製時不讀也不寫快取：測試一定會走到指定來源，測試資料也不會留給之後的正式執行。"""
     cache = out / "klines_cache.json"
-    if not no_cache and cache.is_file():
+    testing = _spot_klines().injecting()
+    market = None
+    if not no_cache and not testing and cache.is_file():
         try:
             d = json.loads(cache.read_text())
             ts = datetime.fromisoformat(d.get("fetched_at"))
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=TZ)
-            if now_tp() - ts <= timedelta(minutes=30) and d.get("klines"):
-                return d
+            if d.get("schema") == CACHE_SCHEMA and now_tp() - ts <= timedelta(minutes=30) and d.get("klines"):
+                market = dict(d, from_cache=True)
         except Exception:
             pass
-    market = fetch_market()
-    cache.write_text(json.dumps(market, ensure_ascii=False, default=str))
+    if market is None:
+        market = fetch_market()
+        if not testing:
+            cache.write_text(json.dumps(market, ensure_ascii=False, default=str))
+    print(f"MIDLONG_KLINE_SOURCE {market['source']} " + " ".join(f"{iv}={s}" for iv, s in market["sources"].items())
+          + f" cache={'hit' if market.get('from_cache') else 'no'} fetched_at={market['fetched_at']}", file=sys.stderr)
     return market
 
 
@@ -1404,6 +1278,10 @@ def generate(out: Path, no_cache: bool = False, style: str | None = None, price:
         "generated_at": now_tp().isoformat(),
         "style": style,
         "kline_source": market.get("source"),
+        "kline_sources": market.get("sources"),
+        "kline_from_cache": bool(market.get("from_cache")),
+        "kline_fetched_at": market.get("fetched_at"),
+        "kline_errors": market.get("errors"),
         "price": st["price"],
         "mid": mid,
         "long": long,

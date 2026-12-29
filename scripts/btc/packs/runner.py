@@ -149,7 +149,8 @@ def prepare_btc2(d, scratch):
     pk["main_range_after"] = (after or {}).get("main_range", {}) and {k: after["main_range"].get(k) for k in ("low", "high")}
     for f in ("report_slim.txt", "report_btc.txt", "btc_short.txt", "forecast_short.txt", "levels.json", "short_model.json"):
         p = os.path.join(out, f)
-        pk[f] = jl(p) if f.endswith(".json") else rd(p)
+        # out 目錄每天重複使用：模型這次失敗時裡面是舊檔，不放進資料包
+        pk[f] = None if rc != 0 else jl(p) if f.endswith(".json") else rd(p)
     rc2, so2, se2 = sh([PY_, "scripts/midlong_model.py", "--forecast"], timeout=600)
     pk["midlong_rc"] = rc2; pk["midlong_forecast"] = so2.strip()
     rc3, so3, se3 = sh([PY_, "publish_btc.py", "--dry-run"], timeout=900)
@@ -185,12 +186,15 @@ def breakout_line():
     if e == "back_inside": return f"・盤整區 {rng} 突破後在 {md} 日線收盤又回到區間內，先前的突破可能是假突破"
     return ""
 
-def verify_btc(text_summary, text_fc):
+def verify_btc(text_summary, text_fc, gone=()):
+    """gone：本次內部狀態確認為模型失敗而移除的預測段落（removed_sections），缺了不算錯，還在反而是錯。"""
     probs = []
     for sec in ("大戶", "未平倉量", "資金費率", "Ahr999"):
         if f"【{sec}】" not in text_summary: probs.append(f"摘要缺【{sec}】")
     for sec in ("短線", "中期", "長期"):
-        if f"【{sec}】" not in text_fc: probs.append(f"預測缺【{sec}】")
+        here = f"【{sec}】" in text_fc
+        if not here and sec not in gone: probs.append(f"預測缺【{sec}】")
+        if here and sec in gone: probs.append(f"【{sec}】模型這次失敗，預測卻仍有這段")
     allt = text_summary + text_fc
     for b in ("OKX", "CryptoQuant", "Hyperliquid", "已移除", "現價來源", "台北時間"):
         if b in allt: probs.append(f"出現禁用字 {b}")
@@ -198,13 +202,22 @@ def verify_btc(text_summary, text_fc):
     return probs
 
 def forecast_state(run_id):
-    """讀 publish_btc.py 寫的內部狀態檔，只認 run_id 相同（同一次執行）的。回傳 (部分缺漏說明或 "", 問題清單)。"""
+    """讀 publish_btc.py 寫的內部狀態檔，只認 run_id 相同（同一次執行）的。回傳 (部分缺漏說明或 "", 問題清單)。
+    還有至少一段是這次產出的就算部分缺漏；三段都沒有（result=failed）或狀態值不認得都是問題。midlong=off 是刻意關閉，中長期由 fengge 供稿。"""
     st = jl(os.path.join(ROOT, "out/publish/forecast_status.json")) or {}
     if not run_id or st.get("run_id") != run_id: return "", ["預測內部狀態檔不是本次執行寫的"]
-    if st.get("fengge") == "ok": return "", []
-    desc = " ".join(f"{k}={st.get(k)}" for k in ("fengge", "short", "midlong"))
-    if st.get("result") == "partial" and "missing" not in (st.get("short"), st.get("midlong")): return desc, []
+    fengge, short, mid = (st.get(k) for k in ("fengge", "short", "midlong"))
+    desc = f"fengge={fengge} short={short} midlong={mid}"
+    known = fengge in ("ok", "missing") and short in ("ok", "missing") and mid in ("ok", "missing", "off")
+    if known and st.get("result") == "ok" and "missing" not in (fengge, short, mid): return "", []
+    if known and st.get("result") == "partial" and ("ok" in (short, mid) or (mid == "off" and fengge == "ok")): return desc, []
     return "", ["預測段落不齊 " + desc]
+
+def removed_sections(run_id):
+    """本次狀態檔確認為模型失敗而移除的預測段落；不是本次的狀態檔就回空的，缺段照樣算錯。"""
+    st = jl(os.path.join(ROOT, "out/publish/forecast_status.json")) or {}
+    if not run_id or st.get("run_id") != run_id or st.get("result") != "partial": return ()
+    return (("短線",) if st.get("short") == "missing" else ()) + (("中期", "長期") if st.get("midlong") == "missing" else ())
 
 def verify_onchain(t):
     probs = []
@@ -272,7 +285,7 @@ def publish(job, d, scratch, text):
     probs, partial = [], ""
     if job == "btc":
         partial, probs = forecast_state(run_id)
-        probs += verify_btc(rd(os.path.join(ROOT, "out/publish/summary_send.txt")), rd(os.path.join(ROOT, "out/publish/forecast_send.txt")))
+        probs += verify_btc(rd(os.path.join(ROOT, "out/publish/summary_send.txt")), rd(os.path.join(ROOT, "out/publish/forecast_send.txt")), removed_sections(run_id))
         if bl and bl not in rd(os.path.join(ROOT, "out/publish/summary_send.txt")): probs.append("盤整突破行沒有出現在發布摘要")
     elif job == "onchain":
         probs = verify_onchain(so)

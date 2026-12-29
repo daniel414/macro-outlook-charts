@@ -1,11 +1,13 @@
-"""共用 BTC 現貨 K 線（stdlib only）。fengge_section.py、leverage_cvd.py 與 short_model.py 共用。
+"""共用 BTC 現貨 K 線（stdlib only）。fengge_section.py、leverage_cvd.py、short_model.py 與 scripts/midlong_model.py 共用。
 來源順序：Binance api.binance.com -> data-api.binance.vision -> OKX BTC-USDT -> Bitstamp btcusd。
 只用公開現貨 API；不用 proxy／VPN，不碰 fapi。來源名稱只進 stderr 與內部欄位，不可寫進公開文字或圖。
 
 統一格式 bar = (open_ms, o, h, l, c, volume_btc, close_ms)，舊→新，毫秒、UTC：
-  close_ms   開盤 + 週期 − 1ms（Binance close_time 的定義）；「已收完」一律以 close_ms < now 判斷。
-  日／週線   UTC 切，週線自週一 00:00 UTC 起。OKX 用 1Dutc／1Wutc（1D／1W 是 UTC+8 切，不能用）。
-             Bitstamp 沒有週線，用日線合成；開頭不足七天的那一週丟掉。日線單次最多 1000 根（約 142 週），要更多才往前分頁。
+  close_ms   下一週期開盤 − 1ms（Binance close_time 的定義；月線按日曆月）；「已收完」一律以 close_ms < now 判斷。
+  日／週／月 UTC 切，週線自週一、月線自每月 1 日 00:00 UTC 起。OKX 用 1Dutc／1Wutc／1Mutc（1D／1W／1M 是 UTC+8 切，不能用）。
+             Bitstamp 沒有週線與月線，用日線合成；開頭不足整週／整月的那一根丟掉（可能只是分頁切斷，開盤價不是真的）。
+             日線單次最多 1000 根（約 142 週），要更多才往前分頁。要了 1M 時，同一份日線歷史也供 1w、1d 使用，不重抓。
+             Binance、OKX 直接回傳的第一根（上市當週／當月）照交易所原樣保留。
   Binance    volume = k[5]，BTC 數量。
   OKX        [ts,o,h,l,c,vol,volCcy,volCcyQuote,confirm]，新→舊。現貨取 vol（索引 5）。
   Bitstamp   timestamp 是秒（×1000）；取 volume。
@@ -19,23 +21,25 @@
 
 測試用環境變數（被模擬失敗的來源不會發出請求）：
   SPOT_KLINE_FAIL    binance451｜binance418｜binance｜okx｜bitstamp｜binance_okx｜all，可用逗號組合；不認得的值直接報錯。
+  SPOT_KLINE_FAIL_SCRIPTS  腳本檔名（可用逗號組合，例如 short_model.py）：SPOT_KLINE_FAIL 只對這些腳本生效；沒設定＝全部腳本。
   SPOT_KLINE_RECORD  目錄：把每個原始回應存成 <source>_<interval>_<頁>.json（含存檔時間）。
   SPOT_KLINE_REPLAY  目錄：只讀上述檔案、完全不連網；「現在」用存檔時間。沒有檔案的來源視為失敗。
 """
-import http.client, json, os, sys, time, urllib.error, urllib.request
+import calendar, http.client, json, os, sys, time, urllib.error, urllib.request
 
 UA = {"User-Agent": "btc-spot-klines/1.0"}
 SOURCES = ("binance", "binance_vision", "okx", "bitstamp")
 BINANCE = {"binance": "https://api.binance.com", "binance_vision": "https://data-api.binance.vision"}
 STEP = {"1h": 3600000, "4h": 14400000, "1d": 86400000, "1w": 604800000}
-OKX_BAR = {"1h": "1H", "4h": "4H", "1d": "1Dutc", "1w": "1Wutc"}
+OKX_BAR = {"1h": "1H", "4h": "4H", "1d": "1Dutc", "1w": "1Wutc", "1M": "1Mutc"}   # 月線長度不固定，不放進 STEP，見 close_ms()
 WEEK_OFF = 4 * 86400000          # epoch 是週四；+4 天 = 週一 00:00 UTC
 TIMEOUT = 8          # 秒；最壞情況 Binance 兩站各一次＋備援兩站各兩次 ≈ 50 秒，低於 publish_btc 給 fengge 的時限
 CACHE_SEC = 300
 FAILS = {"binance451": (("binance", "binance_vision"), 451), "binance418": (("binance", "binance_vision"), 418),
          "binance": (("binance", "binance_vision"), 451), "okx": (("okx",), 503), "bitstamp": (("bitstamp",), 503),
          "binance_okx": (("binance", "binance_vision", "okx"), 451), "all": (SOURCES, 503)}
-_BARS, _RAW, _DEAD, _USED, _QUOTE = {}, {}, {}, {}, {}
+_BARS, _RAW, _DEAD, _USED, _QUOTE, _DAYS = {}, {}, {}, {}, {}, {}
+_DEADLINE = [None]   # get_set(budget=) 給目前來源的截止時間
 
 
 class SourceError(RuntimeError):
@@ -47,7 +51,17 @@ def log(msg): print(msg, file=sys.stderr)
 
 def reset():
     """清掉程序內的快取與來源狀態（測試用）。"""
-    for d in (_BARS, _RAW, _DEAD, _USED, _QUOTE): d.clear()
+    for d in (_BARS, _RAW, _DEAD, _USED, _QUOTE, _DAYS): d.clear()
+
+
+def month_start(ms, add=0):
+    """ms 所在 UTC 月份（再加 add 個月）1 日 00:00 的毫秒。"""
+    t = time.gmtime(ms // 1000); m = t.tm_year * 12 + t.tm_mon - 1 + add
+    return calendar.timegm((m // 12, m % 12 + 1, 1, 0, 0, 0)) * 1000
+
+
+def close_ms(iv, open_ms):
+    return (month_start(open_ms, 1) if iv == "1M" else open_ms + STEP[iv]) - 1
 
 
 def sources():
@@ -65,7 +79,14 @@ def quotes(iv):
     return dict(_QUOTE.get((_USED.get(iv), iv), {}))
 
 
+def injecting():
+    """這支腳本目前是否在失敗注入、重播或錄製狀態（呼叫端用來略過自己的快取）。"""
+    return any(_injected(s) for s in SOURCES) or bool(os.environ.get("SPOT_KLINE_REPLAY") or os.environ.get("SPOT_KLINE_RECORD"))
+
+
 def _injected(source):
+    only = [x for x in os.environ.get("SPOT_KLINE_FAIL_SCRIPTS", "").replace(" ", "").split(",") if x]
+    if only and os.path.basename(sys.argv[0] if sys.argv else "") not in only: return None
     for tok in os.environ.get("SPOT_KLINE_FAIL", "").replace(" ", "").split(","):
         if not tok: continue
         if tok not in FAILS: raise ValueError(f"SPOT_KLINE_FAIL 不認得：{tok}")
@@ -86,8 +107,10 @@ def _request(source, name, url):
         return d["payload"], d["saved_at_ms"]
     # 備援來源遇到逾時／斷線／5xx 重試一次；4xx（限流、地區限制）與 Binance 一律不重試
     for left in ((0,) if source in BINANCE else (1, 0)):
+        rest = TIMEOUT if _DEADLINE[0] is None else _DEADLINE[0] - time.time()
+        if rest <= 0: raise SourceError("time budget used up")
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=TIMEOUT) as r: payload = json.load(r)
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=min(TIMEOUT, rest)) as r: payload = json.load(r)
             break
         except urllib.error.HTTPError as e:
             if e.code < 500 or not left: raise SourceError(f"HTTP {e.code}")
@@ -133,7 +156,7 @@ def _load_okx(source, iv, want):
             after = f"&after={rows[-1][0]}"; page += 1
         bars, bad = [], 0
         for t in sorted(by):
-            r = by[t]; close = t + STEP[iv] - 1
+            r = by[t]; close = close_ms(iv, t)
             bad += (r[8] == "1") != (close < now)
             bars.append((t, *map(float, r[1:6]), close))
         if not bad:
@@ -145,20 +168,37 @@ def _load_okx(source, iv, want):
     raise SourceError("confirm flag disagrees with close_time")
 
 
-def _load_bitstamp(source, iv, want, name=None, end=None):
+def _load_bitstamp(source, iv, want):
+    if iv == "1M":      # 200 個月約 6,200 天；Bitstamp 日線自 2011-08 起，8 頁足夠取完
+        days, now = _bitstamp_days(source, want * 31 + 31, "1M", 8)
+        _DAYS[source] = (days, now, time.time())
+        return monthly(days)[-want:], now
+    hit = _DAYS.get(source)
+    if hit and iv in ("1d", "1w") and time.time() - hit[2] < CACHE_SEC:   # 月線已經抓過整份日線歷史
+        return (hit[0] if iv == "1d" else weekly(hit[0]))[-want:], hit[1]
     if iv == "1w":
-        need = want * 7 + 7
-        days, now = _load_bitstamp(source, "1d", min(need, 1000), "1w")   # 存檔名用 1w，免得和 1d 互相覆蓋
-        page = 1
-        while need > 1000 and len(days) < need and page < 5 and days:   # 1000 根以內維持單次請求
-            try: older, _ = _load_bitstamp(source, "1d", min(need - len(days), 1000), f"1w_{page}", days[0][0] // 1000 - 1)
-            except SourceError as e:      # 較舊的分頁拿不到就用已有的；夠不夠由 _load 的根數下限決定
-                log(f"SPOT_KLINE_PAGE_FAILED source={source} interval=1w page={page} error={e}"); break
-            older = [b for b in older if b[0] < days[0][0]]
-            if not older: break
-            days = older + days; page += 1
+        days, now = _bitstamp_days(source, want * 7 + 7, "1w", 5)
         return weekly(days), now
-    d, now = _request(source, name or iv, f"https://www.bitstamp.net/api/v2/ohlc/btcusd/?step={STEP[iv] // 1000}&limit={min(want, 1000)}" + (f"&end={end}" if end else ""))
+    return _bitstamp_page(source, iv, want, iv)
+
+
+def _bitstamp_days(source, need, name, pages):
+    """最近 need 根日線：1000 根以內維持單次請求，更多才往前分頁。存檔名用呼叫端的週期，免得和 1d 互相覆蓋。
+    較舊的分頁拿不到就用已有的；夠不夠由 _load 的根數下限決定。"""
+    days, now = _bitstamp_page(source, "1d", need, name)
+    page = 1
+    while need > 1000 and len(days) < need and page < pages and days:
+        try: older, _ = _bitstamp_page(source, "1d", need - len(days), f"{name}_{page}", days[0][0] // 1000 - 1)
+        except SourceError as e:
+            log(f"SPOT_KLINE_PAGE_FAILED source={source} interval={name} page={page} error={e}"); break
+        older = [b for b in older if b[0] < days[0][0]]
+        if not older: break
+        days = older + days; page += 1
+    return days, now
+
+
+def _bitstamp_page(source, iv, want, name, end=None):
+    d, now = _request(source, name, f"https://www.bitstamp.net/api/v2/ohlc/btcusd/?step={STEP[iv] // 1000}&limit={min(want, 1000)}" + (f"&end={end}" if end else ""))
     rows = (d.get("data") or {}).get("ohlc") or []
     return sorted((int(r["timestamp"]) * 1000, *(float(r[k]) for k in ("open", "high", "low", "close", "volume")),
                    int(r["timestamp"]) * 1000 + STEP[iv] - 1) for r in rows), now
@@ -172,6 +212,14 @@ def weekly(days):
             for k, g in sorted(wk.items()) if g[0][0] == k]
 
 
+def monthly(days):
+    """日線合成 UTC 日曆月；開頭不是 1 日的殘月丟掉，最後一個月可未收完。"""
+    mo = {}
+    for b in days: mo.setdefault(month_start(b[0]), []).append(b)
+    return [(k, g[0][1], max(x[2] for x in g), min(x[3] for x in g), g[-1][4], sum(x[5] for x in g), close_ms("1M", k))
+            for k, g in sorted(mo.items()) if g[0][0] == k]
+
+
 def _load(source, iv, n, floor=None):
     """某來源某週期至少 n 根已收 K 線；根數不足、資料過舊或備援有缺根都算失敗。floor：仍抓 n 根，但有 floor 根就接受。"""
     least = min(n, 999) if floor is None else min(n, floor)
@@ -181,22 +229,23 @@ def _load(source, iv, n, floor=None):
     bars, now = fn(source, iv, n + 1)
     closed = sum(b[6] < now for b in bars)
     if closed < least: raise SourceError(f"{iv}: only {closed} closed bars, need {least}")
-    if bars[-1][6] < now - STEP[iv]: raise SourceError(f"{iv}: stale, last open {bars[-1][0]}")
-    if source not in BINANCE and any(b[0] - a[0] != STEP[iv] for a, b in zip(bars, bars[1:])): raise SourceError(f"{iv}: gap in bars")
+    if close_ms(iv, bars[-1][6] + 1) < now: raise SourceError(f"{iv}: stale, last open {bars[-1][0]}")
+    if source not in BINANCE and any(b[0] != close_ms(iv, a[0]) + 1 for a, b in zip(bars, bars[1:])): raise SourceError(f"{iv}: gap in bars")
     _BARS[(source, iv)] = hit = (bars, now, time.time())
     return hit
 
 
-def get_set(specs, floor=None, optional=()):
+def get_set(specs, floor=None, optional=(), budget=None):
     """specs = {interval: 已收根數}。回傳 {interval: (bars, now_ms)}，盡量全部來自同一來源；全部失敗丟 RuntimeError。
     floor = {interval: 可接受的最少已收根數}（預設＝specs）。
-    optional：這些週期只向選定的來源要，單獨失敗就不放進回傳值，不為它換掉整組來源。"""
+    optional：這些週期只向選定的來源要，單獨失敗就不放進回傳值，不為它換掉整組來源。
+    budget：每個來源最多用幾秒（預設不限），呼叫端有整體時限時用；用完就換下一個來源，Bitstamp 較舊的分頁則停在已有的。"""
     floor, extra = floor or {}, {iv: n for iv, n in specs.items() if iv in optional}
     specs = {iv: n for iv, n in specs.items() if iv not in optional}
     partial = {}
     for s in SOURCES:
         if s in _DEAD: continue
-        got = {}
+        got = {}; _DEADLINE[0] = time.time() + budget if budget else None
         try:
             for iv, n in specs.items(): got[iv] = _load(s, iv, n, floor.get(iv))
         except Exception as e:
@@ -207,7 +256,9 @@ def get_set(specs, floor=None, optional=()):
         for iv, n in extra.items():
             try: got[iv] = _load(s, iv, n, floor.get(iv))
             except Exception as e: log(f"SPOT_KLINE_OPTIONAL_MISSING source={s} interval={iv} error={e}")
+        _DEADLINE[0] = None
         return _done({iv: (s, h) for iv, h in got.items()})
+    _DEADLINE[0] = None
     if all(iv in partial for iv in specs): return _done(partial)
     raise RuntimeError("spot klines unavailable: " + "; ".join(f"{k}: {v}" for k, v in _DEAD.items()))
 

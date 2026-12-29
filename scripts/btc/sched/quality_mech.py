@@ -11,6 +11,14 @@ PY_ = os.path.join(ROOT, ".venv/bin/python")
 def ro(p):
     return sqlite3.connect(f"file:{p}?mode=ro", uri=True)
 
+def model_gone(stderr, missing):
+    """missing 裡面，被這次 publish 的 FORECAST_STATUS（stderr 那一行）確認為「模型失敗所以移除」的段落。三段全失敗（result=failed）不算。"""
+    m = re.findall(r"^FORECAST_STATUS (\{.*\})$", stderr or "", re.M)
+    try: st = json.loads(m[-1]) if m else {}
+    except ValueError: st = {}
+    if st.get("result") != "partial": return []
+    return [s for s in missing if st.get("short" if s == "短線" else "midlong") == "missing"]
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--out", default=""); ap.add_argument("--no-dryrun", action="store_true")
     a = ap.parse_args()
@@ -111,9 +119,11 @@ def main():
             m = re.search(r"BTC ([\d,]+)", summ); dr["btc"] = m.group(1) if m else None
             rep["dry_run"] = dr
             if r.returncode != 0: P(f"publish dry-run rc={r.returncode}")
-            if len(ss) < 4 or len(fs) < 3: P(f"dry-run 段落缺漏 {ss} {fs}")
+            missing = [s for s in ("短線", "中期", "長期") if s not in fs]
+            gone = model_gone(r.stderr, missing); dr["model_failed_sections"] = gone
+            if len(ss) < 4 or set(missing) - set(gone): P(f"dry-run 段落缺漏 {ss} {fs}")
+            if gone: P("dry-run 模型失敗，這些段落沒有發布：" + "、".join(gone))
             if dr["removed_sections_present"] or dr["price_source_text_present"]: P("dry-run 出現已移除段落或現價來源")
-            if dr["short_fallback"]: P("dry-run 短線模型失敗，沿用舊短線段")
             if dr["taipei_time_text"]: P("輸出出現「台北時間」")
         except Exception as e:
             P(f"dry-run 失敗 {e}")
