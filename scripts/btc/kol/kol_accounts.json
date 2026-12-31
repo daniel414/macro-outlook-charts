@@ -4,7 +4,7 @@
   "id": "1835749639380779008",
   "name": "Killa",
   "followers": 235725,
-  "since_id": "2138366449202991353"
+  "since_id": "2138417900008493412"
  },
  {
   "username": "WallStreet0Name",
@@ -53,35 +53,35 @@
   "id": "1004687124141150208",
   "name": "CryptoAmsterdam",
   "followers": 139362,
-  "since_id": "2138257155446784488"
+  "since_id": "2138404133459591248"
  },
  {
   "username": "KrownCryptoCave",
   "id": "807022837777203201",
   "name": "Krown",
   "followers": 110248,
-  "since_id": "2138369280953483486"
+  "since_id": "2138435843404800114"
  },
  {
   "username": "qinbafrank",
   "id": "1338075202798809089",
   "name": "qinbafrank",
   "followers": 160464,
-  "since_id": "2138312643790377114"
+  "since_id": "2138427845504634951"
  },
  {
   "username": "jstin0502",
   "id": "1255552976740990977",
   "name": "jstin",
   "followers": 2525,
-  "since_id": "2137963322314277162"
+  "since_id": "2138433317020258318"
  },
  {
   "username": "RektProof",
   "id": "1094038634297085952",
   "name": "RektProof",
   "followers": 270883,
-  "since_id": "2138306734884294802"
+  "since_id": "2138413438326202576"
  },
  {
   "username": "SailorManCrypto",
@@ -130,14 +130,14 @@
   "id": "1363718997494013953",
   "name": "以太坊教授幣哥",
   "followers": 1636,
-  "since_id": "2138243742335455434"
+  "since_id": "2138425696334827683"
  },
  {
   "username": "TomCrown",
   "id": "980467188615319560",
   "name": "Tom Crown",
   "followers": 62222,
-  "since_id": "2138341170824482989"
+  "since_id": "2138400831388930537"
  },
  {
   "username": "BobLoukas",
@@ -165,12 +165,19 @@
   "id": "2089983714436759552",
   "name": "Royal Kane",
   "followers": 208871,
-  "since_id": "2138346594122825988"
+  "since_id": "2138399070758867234"
  },
  {
   "username": "CryptoCon_",
   "id": "1046541593912664064",
   "name": "CryptoCon",
-  "followers": 126223
+  "followers": 126223,
+  "since_id": "2138398238038516032"
+ },
+ {
+  "username": "brickcryptox",
+  "id": "2078884926162915328",
+  "name": "Brick",
+  "followers": 18174
  }
 ]
