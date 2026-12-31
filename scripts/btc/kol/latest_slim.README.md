@@ -9,7 +9,7 @@
   - points：2–4 條重點，每條 ≤ 30 字，只留近 3 天仍有效的價位；不寫舊日誌、個股、標的不明的貼文、重複內容。
   - omit：true 表示這次不顯示此人（選填）。
 - 禁用字（出現就整組圖不發）：未談、標的無法確認、無法確認、不列入、不列為、屬個股、未註明、未給 BTC、數天、數週、數日、網址、距今、距離、距現價。
-- 價位寫 K（例 58.4–58.7K），文字訊息會自動轉成 58,400–58,700。一律寫 X 帳號、不加 @；例外：ethbitbrother 寫「以太坊教授幣哥」、blknoiz06 寫「Ansem」。
+- 價位寫 K（例 58.4–58.7K），文字訊息會自動轉成 58,400–58,700。分析師一律寫顯示名稱，由 kol/kol_accounts.json 的 name 讀取，例如 CryptoCon；不寫 @帳號。輸出時 kol_chart.py 與 publish_btc.py 會透過 kol/display_names.py 自動轉換，並去除 emoji 與標語尾巴。圖片或文字出現 @英數字，或出現鋒哥、街哥、托尼老師，就不會發布。accounts[].handle 仍保留 X 帳號，只供內部對應。
 
 ## common_levels 改為程式計算（2026-11-26，Daniel：要公正）
 - slim 的 common_levels 不再由 routine 判讀後手寫。kol_chart.py 每次出圖／出文字時，用 kol/consensus_levels.py 從 latest_view.json 每位分析師的 price_levels 重算（一人一票、±1.5% 合併、至少 3 人）。

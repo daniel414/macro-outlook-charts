@@ -4,6 +4,7 @@ Incremental fetch per account (x MCP, write_to_file=true):
 then: python3 ingest.py <username> <result_file> ...   (updates since_id, prints quota left)
 
 Account roster (as of 2026-11-26): read usernames from kol_accounts.json.
+Public names (2026-12-31): /btckol images and text use the name field in kol_accounts.json (X display name), via kol/display_names.py. When adding an analyst, store a clean readable display name there.
 Do NOT fetch @xtony1314 (removed earlier; same numeric id as former @xy_xtony).
 Do NOT fetch @xy_xtony, alias @XiaoYao_Capital, or Telegram t.me/s/XiaoYao_Cap (托尼老師 removed from /btckol 2026-11-26).
 Do NOT fetch @Vida_BWE (removed from /btckol 2026-11-02; X account is protected).

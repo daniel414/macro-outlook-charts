@@ -217,7 +217,7 @@ def verify_kol(t):
     return (["不得出現時區 " + "、".join(tz)] if tz else []) + ([] if len(L) > 1 and KOL_WHEN.fullmatch(L[1]) else ["第二行時間格式不對"])
 def kol_public(t):
     """/btckol 文字的最後一關，--kol-text、dry-run 與正式發布都經過：拿掉時區再檢查，不合格就不發（保留上一版 kol_latest）。"""
-    t = strip_tz_kol(t); probs = verify_kol(t)
+    t = xh(strip_tz_kol(t)); probs = verify_kol(t) + kol_display().public_issues(t)
     if probs: raise RuntimeError("kol text blocked: " + "；".join(probs))
     return t
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u20E3]")
@@ -317,21 +317,23 @@ def _quiet(a, days=3):
         import datetime as _d
         return (_d.date.today() - _d.date.fromisoformat(a.get("latest_post", "")[:10])).days > days
     except Exception: return False
-# Analyst name -> X handle (Daniel 2026-10-24: 分析師一律用 X 帳號)
-X_HANDLE = {"benjamincowen": "benjamincowen", "Benjamin Cowen": "benjamincowen", "Cowen": "benjamincowen",
-            "KrownCryptoCave": "KrownCryptoCave", "Krown": "KrownCryptoCave", "KillaXBT": "KillaXBT", "Killa": "KillaXBT",
-            "SailorManCrypto": "SailorManCrypto", "SailorMan": "SailorManCrypto", "Murphychen888": "Murphychen888", "Murphy": "Murphychen888",
-            "market_beggar": "market_beggar", "qinbafrank": "qinbafrank", "0xCryptoChan": "0xCryptoChan", "damskotrades": "damskotrades",
-            "rektcapital": "rektcapital", "RektProof": "RektProof", "WallStreet0Name": "WallStreet0Name", "jstin0502": "jstin0502", "zemummy1": "zemummy1", "十老板": "zemummy1", "ethbitbrother": "ethbitbrother"}
+# Analyst names (Daniel 2026-12-31): /btckol 圖片與文字一律用 kol/kol_accounts.json 的 name
+_KOL_DISPLAY_CACHE = None
+def kol_display():
+    global _KOL_DISPLAY_CACHE
+    if _KOL_DISPLAY_CACHE is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("kol_display_names", os.path.join(HERE, "kol", "display_names.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _KOL_DISPLAY_CACHE = mod
+    return _KOL_DISPLAY_CACHE
+
 def xh_name(h):
-    if h == "blknoiz06": return "Ansem"
-    if h == "ethbitbrother": return "以太坊教授幣哥"
-    return "@" + X_HANDLE.get(h, h)
+    return kol_display().display_name(h)
 def xh(text):
-    """Replace bare analyst names in free text with @handle (skip already-@ and parts of longer words)."""
-    for k in sorted(X_HANDLE, key=len, reverse=True):
-        text = re.sub(r"(?<![@A-Za-z0-9_])" + re.escape(k) + r"(?![A-Za-z0-9_])", "@" + X_HANDLE[k], text)
-    return text
+    """Replace analyst handles in free text with roster display names."""
+    return kol_display().replace_names(text)
 def _one(a, cap=46):
     """One short sentence per analyst (Daniel 2026-10-27): core view clipped at a clause boundary, plus up to 2 key levels not already in it."""
     r = xh(kfmt(a.get("reason", ""))).split("；")[0].rstrip("。").strip()
@@ -540,6 +542,7 @@ def summary(j, when):
 def publish_kol_dry(when, stamp, out_dir):
     """--kol-only --dry-run: same render + JPEG/preview + kol_text as publish_kol, written to out_dir only.
     No GitHub upload, no kol_latest.json change, no LINE."""
+    txt_checked = kol_text()   # 文字不合格就不輸出
     os.makedirs(out_dir, exist_ok=True)
     r = subprocess.run([os.path.join(HERE, ".venv/bin/python"), os.path.join(HERE, "kol_chart.py"),
                         "--out-prefix", os.path.join(out_dir, f"btc_kol_{stamp}")],
@@ -556,7 +559,7 @@ def publish_kol_dry(when, stamp, out_dir):
         ph = ki.copy(); ph = ph.resize((1080, round(ki.size[1] * 1080 / ki.size[0])), Image.Resampling.LANCZOS)
         kph = os.path.join(out_dir, f"p{i}_phone.jpg"); ph.save(kph, "JPEG", quality=88, optimize=True)
         imgs.append({"page": i, "image": kb, "preview": kpv, "phone": kph})
-    txt = kol_text()
+    txt = txt_checked
     open(os.path.join(out_dir, "kol_text.txt"), "w", encoding="utf-8").write(txt)
     k = {"date": when.strftime("%Y-%m-%d %H:%M"), "kol_text": txt, "kol_images": imgs, "dry_run": True}
     open(os.path.join(out_dir, "kol_latest.preview.json"), "w", encoding="utf-8").write(json.dumps(k, ensure_ascii=False, indent=1))
@@ -569,6 +572,7 @@ def publish_kol(when, stamp, require=False):
     failure: do not upload; keep previous kol_latest. If require=True ( --kol-only ), re-raise/exit."""
     os.makedirs(os.path.join(HERE, "out/publish"), exist_ok=True)
     try:
+        txt_checked = kol_text()   # 上傳任何圖片前先檢查文字
         r = subprocess.run([os.path.join(HERE, ".venv/bin/python"), os.path.join(HERE, "kol_chart.py")],
                            cwd=HERE, capture_output=True, text=True, timeout=180)
         if r.stderr:
@@ -591,7 +595,7 @@ def publish_kol(when, stamp, require=False):
             u2 = pinned(gh_put(m2, open(kpv, "rb").read(), "btc kol preview " + stamp + tag), m2)
             uploaded.append({"page": i, "image_url": u1, "preview_url": u2, "local_jpg": kb, "local_png": png})
         # Worker-compatible primary fields = page 1; extras for multi-image clients
-        k = {"date": when.strftime("%Y-%m-%d %H:%M"), "kol_text": kol_text(),
+        k = {"date": when.strftime("%Y-%m-%d %H:%M"), "kol_text": txt_checked,
              "kol_image_url": uploaded[0]["image_url"],
              "kol_preview_url": uploaded[0]["preview_url"],
              "kol_images": [{"image_url": u["image_url"], "preview_url": u["preview_url"], "page": u["page"]} for u in uploaded]}

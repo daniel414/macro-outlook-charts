@@ -323,6 +323,11 @@ def render_page(v, rows, out, page_i, page_n, show_summary, layout_violations):
 
     def put(d, xy, text, font, fill, anchor="lt", label=""):
         bb = d.textbbox(xy, text, font=font, anchor=anchor)
+        text = public_text(text)
+        layout_violations.extend(kol_display().public_issues(text))
+        bb = d.textbbox(xy, text, font=font, anchor=anchor)
+        if bb[0] < left - 2 or bb[2] > right + 2:
+            layout_violations.append(f"text_overflow:{label}")
         boxes.append((label, bb)); drawn_lines.append((label, text))
         d.text(xy, text, font=font, fill=fill, anchor=anchor)
         return bb
@@ -389,7 +394,7 @@ def render_page(v, rows, out, page_i, page_n, show_summary, layout_violations):
         for a in rows:
             st = a.get("stance", "-")
             col = SC.get(st, TH["text"])
-            handle = a["handle"]
+            handle = display_name(a["handle"])
             stl = a.get("stance_note") or ("未談" if st == "未談BTC" else st)
             hf, sf = F(fs(56), True), F(fs(52), True)
             hw = d.textlength(handle, font=hf)
@@ -530,10 +535,19 @@ LEVEL_DAYS = 3           # auto fallback: dated log segments newer than this are
 MAX_COMMON = 6
 MAX_POINTS, MIN_POINTS = 4, 2
 WATERMARK = "4dan.app"
-DISPLAY = {"ethbitbrother": "以太坊教授幣哥", "blknoiz06": "Ansem"}   # 2026-12-07: 以太坊教授幣哥; 2026-12-09: Ansem (traderfengge display removed 2026-12-09)
+_KOL_DISPLAY_CACHE = None
+def kol_display():
+    global _KOL_DISPLAY_CACHE
+    if _KOL_DISPLAY_CACHE is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("kol_display_names", os.path.join(HERE, "kol", "display_names.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _KOL_DISPLAY_CACHE = mod
+    return _KOL_DISPLAY_CACHE
 # Rendered / text content must never contain these
 BANNED = ["未談", "標的無法確認", "無法確認", "不列入", "不列為", "屬個股", "未註明", "未給 BTC", "數天", "數週",
-          "數日", "http", "www.", "t.me", "youtube.com", "距今", "距離", "距現價"]
+          "數日", "http", "www.", "t.me", "youtube.com", "距今", "距離", "距現價", "鋒哥", "街哥", "托尼老師", "锋哥", "托尼老师"]
 # Auto fallback: drop log segments that carry these (non-BTC, unconfirmed, promo, empty)
 SEG_DROP = re.compile(r"未談|標的無法確認|無法確認|不列入|不列為|屬個股|未註明|未給 ?BTC|英偉達|NVDA|A 股|美股另記|"
                       r"課程|優惠|贈|抽獎|giveaway|附圖」?$|距|連結內|發布影片|訪談|未給價位|附圖對照|貼圖|貼出|"
@@ -542,7 +556,9 @@ DATE_RE = re.compile(r"^(?:YouTube\s*)?(\d{1,2})/(\d{1,2})(?:[–-]\d{1,2})?(?:\
 
 
 def display_name(h):
-    return DISPLAY.get(h, h)
+    return kol_display().display_name(h)
+def public_text(t):
+    return kol_display().replace_names(t)
 
 
 def slim_enabled():
@@ -726,7 +742,7 @@ def auto_divergence(v):
     return _clean(s).rstrip("。") + "。" if s else ""
 
 
-def build_model(v, use_slim=True):
+def _build_model(v, use_slim=True):
     v = no_tz(v)
     ref = _vdate(v)
     warnings = []
@@ -790,6 +806,18 @@ def build_model(v, use_slim=True):
             "page1_summary": page1_summary_enabled()}
 
 
+def build_model(v, use_slim=True):
+    m = _build_model(v, use_slim=use_slim)
+    for r in m["bull"] + m["bear_neutral"]:
+        r["display_name"] = display_name(r["handle"])
+        r["line"] = public_text(r["line"])
+        r["points"] = [public_text(x) for x in r["points"]]
+    m["common_levels"] = [public_text(x) for x in m["common_levels"]]
+    for k in ("divergence", "overview", "overview_text"):
+        m[k] = public_text(m[k])
+    return m
+
+
 def model_strings(m):
     out = list(m["common_levels"]) + [m["divergence"]]
     if m.get("page1_summary") and m.get("overview"):
@@ -797,7 +825,7 @@ def model_strings(m):
     if m.get("page1_summary") and m.get("overview_text"):
         out.append(m["overview_text"])
     for r in m["bull"] + m["bear_neutral"]:
-        out += [r["line"]] + r["points"]
+        out += [r.get("display_name") or display_name(r["handle"]), r["line"]] + r["points"]
     return out
 
 
@@ -811,6 +839,8 @@ def banned_hits(strings):
         for b in BANNED:
             if b in s:
                 hits.append(f"banned:{b}:{s[:30]!r}")
+        for at in kol_display().AT_HANDLE.findall(s):
+            hits.append(f"banned:at_handle:{at}")
         m = EMPTY_INFO_RE.search(s)
         if m:
             hits.append(f"empty_info:{m.group()}:{s[:30]!r}")
@@ -844,7 +874,11 @@ def render_slim_page(m, kind, out, page_i, page_n, max_points, viol):
     n_talk = m["n_talk"]
 
     def put(d, xy, text, font, fill, anchor="lt", label=""):
+        text = public_text(text)
+        viol.extend(kol_display().public_issues(text))
         bb = d.textbbox(xy, text, font=font, anchor=anchor)
+        if bb[0] < left - 2 or bb[2] > right + 2:
+            viol.append(f"text_overflow:{label}")
         boxes.append((label, bb)); d.text(xy, text, font=font, fill=fill, anchor=anchor)
         return bb
 
