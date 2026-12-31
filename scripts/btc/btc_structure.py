@@ -1,12 +1,13 @@
 """Objective BTC structure line for /btc (no patterns, no direction, no entries/stops).
 Price vs this year's / month's / week's open (UTC 00:00 daily bars, week starts Monday) and vs daily MA120
-(mean of the last 120 completed daily closes); label 多方結構/空方結構 = latest completed daily close above/below MA120. Free public data: OKX BTC-USDT 1Dutc, fallback Coinbase BTC-USD.
+(mean of the last 120 completed daily closes); label 多方結構/空方結構 = latest completed daily close above/below MA120. Free public data: Coinbase BTC-USD（沿用目前使用的來源）。
 Usage: btc_structure.py [--price 81912] [--json]  -> prints the section (title line + item line), or nothing on failure.
 Standalone, stdlib only; every failure -> empty output, exit 0."""
 import json, os, sys, urllib.request
 from datetime import datetime, timedelta, timezone
 def _lic(key, env):
     """授權開關（2026-11-26）：btc_summary.json 的 omit_okx／omit_cq，預設關；環境變數 BTC_OMIT_OKX／BTC_OMIT_CQ 可暫時覆蓋。"""
+    if key == "omit_okx": return True   # 2027-01-01：OKX 已永久移除，任何設定或環境變數都不能重新啟用
     v = os.environ.get(env)
     if v not in (None, ""): return v.strip().lower() in ("1", "true", "yes", "on")
     _d = os.path.dirname(os.path.abspath(__file__))
@@ -20,17 +21,6 @@ UA = {"User-Agent": "btc-structure/1.0"}
 def _get(u, t=10):
     return json.load(urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=t))
 def _ms(d): return int(d.timestamp() * 1000)
-def okx():
-    B = "https://www.okx.com/api/v5/market/"
-    def bar_at(day):   # the 1Dutc bar that opens exactly at `day` (UTC 00:00)
-        d = _get(f"{B}history-candles?instId=BTC-USDT&bar=1Dutc&limit=1&after={_ms(day + timedelta(days=1))}")["data"]
-        if not d or int(d[0][0]) != _ms(day): raise ValueError("okx bar missing " + day.date().isoformat())
-        return float(d[0][1])
-    rows = _get(f"{B}candles?instId=BTC-USDT&bar=1Dutc&limit=125")["data"]   # newest first
-    closes = [float(r[4]) for r in rows if r[8] == "1"][:120]
-    if len(closes) < 120: raise ValueError("okx <120 closed bars")
-    px = float(_get(f"{B}ticker?instId=BTC-USDT")["data"][0]["last"])
-    return dict(source="OKX BTC-USDT", bar_at=bar_at, ma120=sum(closes) / 120, last=px, last_close=closes[0])
 def coinbase():
     B = "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400"
     def rng(a, b): return _get(f"{B}&start={a.strftime('%Y-%m-%dT%H:%M:%SZ')}&end={b.strftime('%Y-%m-%dT%H:%M:%SZ')}")
@@ -48,7 +38,7 @@ def snapshot(price=None):
     now = datetime.now(timezone.utc); today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     starts = dict(year=today.replace(month=1, day=1), month=today.replace(day=1), week=today - timedelta(days=today.weekday()))
     err = []
-    for f in ((coinbase,) if _lic("omit_okx", "BTC_OMIT_OKX") else (okx, coinbase)):
+    for f in (coinbase,):
         try:
             s = f(); px = float(price) if price else s["last"]
             opens = {k: s["bar_at"](d) for k, d in starts.items()}

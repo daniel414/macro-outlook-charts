@@ -6,7 +6,7 @@
 寫法由同檔 style 控制：v1 為已核准的口語模板，macro 為總經框架劇本模板（環境變數 MIDLONG_STYLE 或 --style 可暫時覆蓋）。
 會議與弱勢窗口日期讀 midlong_calendar.json，不寫死在模板裡。
 
-資料：現貨 K 線一律由共用模組 spot_klines.py 抓（api.binance.com → data-api.binance.vision → OKX BTC-USDT → Bitstamp btcusd），
+資料：現貨 K 線一律由共用模組 spot_klines.py 抓（api.binance.com → data-api.binance.vision → Bitstamp btcusd），
 鏈上既有輸出，總經既有日報／本地檔。K 線來源名稱只進 stderr 與內部 JSON，不進公開文字。
 總經若缺或過舊，改寫不含數字的定性句，不編造。
 """
@@ -176,7 +176,7 @@ def load_or_fetch_market(out: Path, no_cache: bool) -> dict:
             ts = datetime.fromisoformat(d.get("fetched_at"))
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=TZ)
-            if d.get("schema") == CACHE_SCHEMA and now_tp() - ts <= timedelta(minutes=30) and d.get("klines"):
+            if d.get("schema") == CACHE_SCHEMA and now_tp() - ts <= timedelta(minutes=30) and d.get("klines") and not any("okx" in str(v).lower() for v in [d.get("source"), *(d.get("sources") or {}).values()]):
                 market = dict(d, from_cache=True)
         except Exception:
             pass

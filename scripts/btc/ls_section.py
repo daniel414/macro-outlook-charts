@@ -6,6 +6,7 @@ import json
 
 def _lic(key, env):
     """授權開關（2026-11-26）：btc_summary.json 的 omit_okx／omit_cq，預設關；環境變數 BTC_OMIT_OKX／BTC_OMIT_CQ 可暫時覆蓋。"""
+    if key == "omit_okx": return True   # 2027-01-01：OKX 已永久移除，任何設定或環境變數都不能重新啟用
     v = os.environ.get(env)
     if v not in (None, ""): return v.strip().lower() in ("1", "true", "yes", "on")
     _d = os.path.dirname(os.path.abspath(__file__))

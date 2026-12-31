@@ -148,7 +148,7 @@ def binance_cycle():
 
 def spot():
     for url, f in [("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT", lambda j: float(j["price"])),
-                   ("https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT", lambda j: float(j["data"][0]["last"])),
+                   ("https://api.gateio.ws/api/v4/spot/tickers?currency_pair=BTC_USDT", lambda j: float(j[0]["last"])),
                    ("https://www.bitstamp.net/api/v2/ticker/btcusd/", lambda j: float(j["last"]))]:
         try:
             r = requests.get(url, timeout=15)

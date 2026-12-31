@@ -6,6 +6,7 @@ Coinglass's right axis (±1.2). Coinglass's exact formula isn't published; its s
 (long%-difference would stay within ±0.3). Coinglass uses Binance (451 from the box), so values differ.
   python whale_delta_chart.py [--since 2024-01-01] [--out x.png]
 """
+raise SystemExit("此舊圖已停用：不再使用 OKX 資料。")   # 2027-01-01：永久停用
 import argparse, io, os, sqlite3, sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -24,12 +25,8 @@ C = dict(bg="#0e1016", grid="#2a2e39", text="#d1d4dc", muted="#8a8f9c", pos="#3f
 
 
 def delta_daily():
-    c = sqlite3.connect(PDB)
-    g = lambda m: pd.read_sql_query(f"SELECT ts,value FROM series WHERE src='okx' AND metric='{m}' AND tf='1D' ORDER BY ts", c).set_index("ts").value
-    d = (g("top_ls_position") - g("ls_account")).dropna()
-    # OKX 1D bars start 00:00 UTC+8 (16:00 UTC prev day) -> label by Taipei date
-    d.index = pd.to_datetime(d.index, unit="s").tz_localize("UTC").tz_convert("Asia/Taipei").normalize().tz_localize(None)
-    return d
+    """此舊圖只使用 OKX 資料，已永久停用。"""
+    raise SystemExit("此舊圖已停用：不再使用 OKX 資料。")
 
 
 def price_daily():

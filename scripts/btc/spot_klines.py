@@ -1,5 +1,5 @@
 """共用 BTC 現貨 K 線（stdlib only）。fengge_section.py、leverage_cvd.py、short_model.py 與 scripts/midlong_model.py 共用。
-來源順序：Binance api.binance.com -> data-api.binance.vision -> OKX BTC-USDT -> Bitstamp btcusd。
+來源順序：Binance api.binance.com -> data-api.binance.vision -> Bitstamp btcusd（2027-01-01 移除 OKX）。
 只用公開現貨 API；不用 proxy／VPN，不碰 fapi。來源名稱只進 stderr 與內部欄位，不可寫進公開文字或圖。
 
 統一格式 bar = (open_ms, o, h, l, c, volume_btc, close_ms)，舊→新，毫秒、UTC：
@@ -28,10 +28,9 @@
 import calendar, http.client, json, os, sys, time, urllib.error, urllib.request
 
 UA = {"User-Agent": "btc-spot-klines/1.0"}
-SOURCES = ("binance", "binance_vision", "okx", "bitstamp")
+SOURCES = ("binance", "binance_vision", "bitstamp")
 BINANCE = {"binance": "https://api.binance.com", "binance_vision": "https://data-api.binance.vision"}
 STEP = {"1h": 3600000, "4h": 14400000, "1d": 86400000, "1w": 604800000}
-OKX_BAR = {"1h": "1H", "4h": "4H", "1d": "1Dutc", "1w": "1Wutc", "1M": "1Mutc"}   # 月線長度不固定，不放進 STEP，見 close_ms()
 WEEK_OFF = 4 * 86400000          # epoch 是週四；+4 天 = 週一 00:00 UTC
 TIMEOUT = 8          # 秒；最壞情況 Binance 兩站各一次＋備援兩站各兩次 ≈ 50 秒，低於 publish_btc 給 fengge 的時限
 CACHE_SEC = 300
@@ -143,29 +142,6 @@ def _load_binance(source, iv, want):
     return [(int(r[0]), *map(float, r[1:6]), int(r[6])) for r in d], now
 
 
-def _load_okx(source, iv, want):
-    for attempt in (0, 1):
-        by, after, page, now = {}, "", 0, 0
-        while len(by) < want and page < 10:
-            u = f"https://www.okx.com/api/v5/market/{'history-candles' if after else 'candles'}?instId=BTC-USDT&bar={OKX_BAR[iv]}&limit=300{after}"
-            d, now = _request(source, f"{iv}_{page}", u)
-            if str(d.get("code", "0")) != "0": raise SourceError(f"okx code {d.get('code')}")
-            rows = d.get("data") or []
-            if not rows: break
-            for r in rows: by.setdefault(int(r[0]), r)
-            after = f"&after={rows[-1][0]}"; page += 1
-        bars, bad = [], 0
-        for t in sorted(by):
-            r = by[t]; close = close_ms(iv, t)
-            bad += (r[8] == "1") != (close < now)
-            bars.append((t, *map(float, r[1:6]), close))
-        if not bad:
-            _QUOTE[(source, iv)] = {t: float(r[7]) for t, r in by.items()}
-            return bars, now
-        # confirm 與 close_time 不一致只會發生在剛跨週期那一刻：等一下重抓一次，仍不一致就換來源
-        if attempt or os.environ.get("SPOT_KLINE_REPLAY"): break
-        time.sleep(2)
-    raise SourceError("confirm flag disagrees with close_time")
 
 
 def _load_bitstamp(source, iv, want):
@@ -225,7 +201,8 @@ def _load(source, iv, n, floor=None):
     least = min(n, 999) if floor is None else min(n, floor)
     hit = _BARS.get((source, iv))
     if hit and time.time() - hit[2] < CACHE_SEC and sum(b[6] < hit[1] for b in hit[0]) >= (n if floor is None else least): return hit
-    fn = _load_okx if source == "okx" else _load_bitstamp if source == "bitstamp" else _load_binance
+    if source not in SOURCES: raise SourceError(f"unsupported spot source: {source}")
+    fn = _load_bitstamp if source == "bitstamp" else _load_binance
     bars, now = fn(source, iv, n + 1)
     closed = sum(b[6] < now for b in bars)
     if closed < least: raise SourceError(f"{iv}: only {closed} closed bars, need {least}")

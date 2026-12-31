@@ -58,6 +58,7 @@ import json as _json_lic, os as _os_lic
 
 def _lic(key, env):
     """授權開關（2026-11-26）：btc_summary.json 的 omit_okx／omit_cq，預設關；環境變數 BTC_OMIT_OKX／BTC_OMIT_CQ 可暫時覆蓋。"""
+    if key == "omit_okx": return True   # 2027-01-01：OKX 已永久移除，任何設定或環境變數都不能重新啟用
     v = _os_lic.environ.get(env)
     if v not in (None, ""): return v.strip().lower() in ("1", "true", "yes", "on")
     _d = _os_lic.path.dirname(_os_lic.path.abspath(__file__))
@@ -117,11 +118,8 @@ def _try_get(url: str, timeout: int = 25) -> tuple[Optional[Any], Optional[str]]
 
 
 def _okx_ct_val() -> float:
-    try:
-        d = _get("https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=BTC-USDT-SWAP")
-        return float(d["data"][0]["ctVal"])
-    except Exception:
-        return 0.01
+    """OKX 已永久移除；保留舊函式名稱，呼叫時回報無資料。"""
+    raise RuntimeError("OKX data removed")
 
 
 # ── Price: Binance USDT perp via www basis (non-fapi) ─────────────────────────
@@ -156,41 +154,8 @@ def fetch_bn_perp_price_basis(hours: int = 250) -> tuple[list[dict], dict]:
 
 # ── Price: full OHLC（禁 fapi；不合成影線）───────────────────────────────────
 def fetch_okx_perp_candles(hours: int = 250) -> tuple[list[dict], dict]:
-    """OKX BTC-USDT-SWAP 1H 完整 OHLC（history-candles 分頁）。"""
-    need = hours + 5
-    by: dict[int, dict] = {}
-    after = None
-    for _ in range(20):
-        url = "https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT-SWAP&bar=1H&limit=100"
-        if after:
-            url += f"&after={after}"
-        d = _get(url)
-        rows = d.get("data") or []
-        if not rows:
-            break
-        for r in rows:
-            ts = int(r[0]) // 1000
-            by[ts] = {
-                "ts": ts,
-                "o": float(r[1]),
-                "h": float(r[2]),
-                "l": float(r[3]),
-                "c": float(r[4]),
-            }
-        after = rows[-1][0]
-        if len(by) >= need:
-            break
-        time.sleep(0.08)
-    candles = [by[k] for k in sorted(by)][-hours:]
-    meta = {
-        "source": "OKX market/history-candles BTC-USDT-SWAP 1H（完整 OHLC）",
-        "note": "非 Binance 永續；禁 fapi，改 OKX 永續真實影線",
-        "n": len(candles),
-        "start_ts": candles[0]["ts"] if candles else None,
-        "end_ts": candles[-1]["ts"] if candles else None,
-        "ohlc": "full",
-    }
-    return candles, meta
+    """OKX 已永久移除；保留舊函式名稱，呼叫時回報無資料。"""
+    raise RuntimeError("OKX data removed")
 
 
 def fetch_bn_spot_ohlc(hours: int = 250) -> tuple[list[dict], dict]:
@@ -211,53 +176,8 @@ def fetch_bn_spot_ohlc(hours: int = 250) -> tuple[list[dict], dict]:
 
 # ── Futures CVD per venue ─────────────────────────────────────────────────────
 def fetch_okx_futures_cvd(hours: int = 240, price_by_ts: Optional[dict] = None) -> tuple[list[dict], dict]:
-    ct = _okx_ct_val()
-    need = hours + 5
-    by: dict[int, dict] = {}
-    now_ms = int(time.time() * 1000)
-    pages = max(3, (need // 90) + 2)
-    for i in range(pages):
-        end_ms = now_ms - i * 100 * 3600 * 1000
-        begin_ms = end_ms - 100 * 3600 * 1000
-        url = (
-            "https://www.okx.com/api/v5/rubik/stat/taker-volume-contract"
-            f"?instId=BTC-USDT-SWAP&period=1H&begin={begin_ms}&end={end_ms}"
-        )
-        d = _get(url)
-        for r in d.get("data") or []:
-            ts = int(r[0]) // 1000
-            sell, buy = float(r[1]), float(r[2])
-            px = (price_by_ts or {}).get(ts) or 0.0
-            by[ts] = {"ts": ts, "delta": (buy - sell) * ct * px, "buy": buy, "sell": sell, "px": px}
-        time.sleep(0.1)
-        if len(by) >= need:
-            break
-    if any(not r.get("px") for r in by.values()):
-        # fill from OKX candles
-        got = {}
-        cursor = str(int(time.time() * 1000))
-        for _ in range(6):
-            d = _get(f"https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT-SWAP&bar=1H&after={cursor}&limit=100")
-            batch = d.get("data") or []
-            if not batch:
-                break
-            for r in batch:
-                got[int(r[0]) // 1000] = float(r[4])
-            cursor = batch[-1][0]
-            time.sleep(0.08)
-        for ts, r in by.items():
-            if not r.get("px"):
-                px = got.get(ts) or (got[min(got, key=lambda k: abs(k - ts))] if got else 0)
-                r["px"] = px
-                r["delta"] = (r["buy"] - r["sell"]) * ct * px
-    rows = [by[k] for k in sorted(by)][-hours:]
-    return rows, {
-        "source": "OKX taker-volume-contract（分頁）",
-        "kind": "real",
-        "n": len(rows),
-        "start_ts": rows[0]["ts"] if rows else None,
-        "end_ts": rows[-1]["ts"] if rows else None,
-    }
+    """OKX 已永久移除；保留舊函式名稱，呼叫時回報無資料。"""
+    raise RuntimeError("OKX data removed")
 
 
 def fetch_gate_futures_cvd(hours: int = 240) -> tuple[list[dict], dict]:
@@ -420,25 +340,8 @@ def fetch_bn_spot_delta(hours: int = 240) -> tuple[list[dict], dict]:
 
 
 def fetch_okx_spot_delta(hours: int = 240, price_by_ts: Optional[dict] = None) -> tuple[list[dict], dict]:
-    d = _get("https://www.okx.com/api/v5/rubik/stat/taker-volume?ccy=BTC&instType=SPOT&period=1H")
-    rows = []
-    for r in d.get("data") or []:
-        ts = int(r[0]) // 1000
-        sell, buy = float(r[1]), float(r[2])  # BTC
-        px = (price_by_ts or {}).get(ts)
-        if not px:
-            continue
-        rows.append({"ts": ts, "delta": (buy - sell) * px})
-    rows.sort(key=lambda x: x["ts"])
-    rows = rows[-hours:]
-    return rows, {
-        "source": "OKX rubik taker-volume SPOT（BTC×價→USDT）",
-        "kind": "real",
-        "n": len(rows),
-        "start_ts": rows[0]["ts"] if rows else None,
-        "end_ts": rows[-1]["ts"] if rows else None,
-        "note": "此端點約 72 根 1H，無法單獨滿 10 天",
-    }
+    """OKX 已永久移除；保留舊函式名稱，呼叫時回報無資料。"""
+    raise RuntimeError("OKX data removed")
 
 
 def fetch_coinbase_spot_delta(hours: int = 240) -> tuple[list[dict], dict]:
@@ -453,21 +356,8 @@ def fetch_coinbase_spot_delta(hours: int = 240) -> tuple[list[dict], dict]:
 
 # ── OI aggregate + candles ────────────────────────────────────────────────────
 def _oi_okx(hours: int) -> tuple[list[dict], dict]:
-    okx_by: dict[int, float] = {}
-    now_ms = int(time.time() * 1000)
-    for i in range(max(3, hours // 90 + 2)):
-        end_ms = now_ms - i * 100 * 3600 * 1000
-        begin_ms = end_ms - 100 * 3600 * 1000
-        d = _get(
-            "https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history"
-            f"?instId=BTC-USDT-SWAP&period=1H&begin={begin_ms}&end={end_ms}&limit=100"
-        )
-        for r in d.get("data") or []:
-            okx_by[int(r[0]) // 1000] = r[3]
-        time.sleep(0.1)
-        if len(okx_by) >= hours:
-            break
-    return [{"ts": k, "usd": okx_by[k]} for k in sorted(okx_by)], {"source": "OKX OI history"}
+    """OKX 已永久移除；保留舊函式名稱，呼叫時回報無資料。"""
+    raise RuntimeError("OKX data removed")
 
 
 def _oi_gate(hours: int) -> tuple[list[dict], dict]:
@@ -515,7 +405,7 @@ def fetch_oi_venues(hours: int = 240) -> tuple[dict[str, list[dict]], dict]:
     """各所 OI 歷史。任何一家失敗（地區限制、逾時、格式不符）只排除那一家；無效值（非有限或 <= 0）剔除，不補 0。"""
     out: dict[str, list[dict]] = {}
     meta: dict = {}
-    for name, fn in ([] if NO_OKX else [("okx", _oi_okx)]) + [("gate", _oi_gate), ("bn", _oi_bn), ("bybit", _oi_bybit), ("bitget", _oi_bitget)]:
+    for name, fn in [("gate", _oi_gate), ("bn", _oi_bn), ("bybit", _oi_bybit), ("bitget", _oi_bitget)]:
         try:
             raw, m = fn(hours)
             key = "btc" if raw and "btc" in raw[0] else "usd"
@@ -610,8 +500,7 @@ def fetch_funding_oi_weighted(oi_maps: dict[str, dict[int, float]], n: int = 60)
     meta = {}
 
     # 任何一家失敗只排除那一家；費率 0 與負值是有效值
-    srcs = [] if NO_OKX else [("okx", "https://www.okx.com/api/v5/public/funding-rate-history?instId=BTC-USDT-SWAP&limit=100",
-                               lambda d: [(int(r["fundingTime"]) // 1000, r.get("realizedRate") or r["fundingRate"]) for r in d["data"]])]
+    srcs = []
     srcs += [
         ("gate", "https://api.gateio.ws/api/v4/futures/usdt/funding_rate?contract=BTC_USDT&limit=100",
          lambda d: [(int(float(r["t"])), r["r"]) for r in d]),
@@ -726,12 +615,8 @@ def _ft(ts):
 
 def build_chart(days: float = 10.0, out: Optional[str] = None, dpi: float = 140) -> str:
     hours = int(days * 24)
-    # v4：完整 OHLC（OKX 永續；失敗則 BN 現貨）
-    try:
-        candles, price_meta = fetch_okx_perp_candles(hours + 5)
-    except Exception as e:
-        candles, price_meta = fetch_bn_spot_ohlc(hours + 5)
-        price_meta["fallback_from"] = f"OKX candles failed: {type(e).__name__}: {e}"
+    # v4：Binance 現貨完整 OHLC
+    candles, price_meta = fetch_bn_spot_ohlc(hours + 5)
     price_by_ts = {int(c["ts"]): float(c["c"]) for c in candles}
     start_ts = candles[0]["ts"]
     end_ts = candles[-1]["ts"] + 3600
@@ -741,7 +626,6 @@ def build_chart(days: float = 10.0, out: Optional[str] = None, dpi: float = 140)
     )
 
     # v4：合約 CVD 僅原始 taker（OKX＋Bitget）；Gate/Bybit 推估不納入
-    okx_f, okx_fm = fetch_okx_futures_cvd(hours + 10, price_by_ts=price_by_ts)
     bitget_f, bitget_fm = fetch_bitget_futures_cvd(hours + 10, price_by_ts=price_by_ts)
     # Bybit：無公開歷史 taker-buy-sell；僅 recent-trade／kline 無拆分 → 跳過（不繞過）
     bybit_skip = {
@@ -757,20 +641,12 @@ def build_chart(days: float = 10.0, out: Optional[str] = None, dpi: float = 140)
         "error": "v4 移除推估；Gate 無絕對 taker 歷史",
     }
     fut, fut_meta = merge_delta_series([
-        ("OKX", okx_f, okx_fm),
         ("Bitget", bitget_f, bitget_fm),
         ("Gate", [], gate_skip),
         ("Bybit", [], bybit_skip),
     ])
     # 單位／符號核對摘要（寫入 meta）
     fut_meta["unit_sign_audit"] = {
-        "OKX": {
-            "endpoint": "rubik/stat/taker-volume-contract BTC-USDT-SWAP",
-            "raw_fields": "[ts, sellVol, buyVol] 張數（contracts）",
-            "conversion": "delta_usd=(buy-sell)*ctVal(0.01 BTC)*close",
-            "sign": "buy-sell（與 CoinGlass taker buy−sell 同向）",
-            "crosscheck_3d_20261025_27": "cum≈負向，對齊 CoinGlass 合約 CVD 下滑",
-        },
         "Bitget": {
             "endpoint": "mix/market/taker-buy-sell BTCUSDT USDT-FUTURES 1H",
             "raw_fields": "buyVolume/sellVolume（幣數 BTC）",
@@ -783,11 +659,9 @@ def build_chart(days: float = 10.0, out: Optional[str] = None, dpi: float = 140)
     }
 
     bn_s, bn_sm = fetch_bn_spot_delta(hours + 10)
-    okx_s, okx_sm = fetch_okx_spot_delta(hours + 10, price_by_ts=price_by_ts)
     cb_s, cb_sm = fetch_coinbase_spot_delta(hours + 10)
     spot, spot_meta = merge_delta_series([
         ("Binance", bn_s, bn_sm),
-        ("OKX", okx_s, okx_sm),
         ("Coinbase", cb_s, cb_sm),
     ])
 

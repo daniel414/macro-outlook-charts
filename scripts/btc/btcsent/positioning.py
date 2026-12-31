@@ -12,7 +12,6 @@ no out-of-sample contrarian-zone edge -> shown as context, never as a signal, no
 import json, time, urllib.request
 from .common import log, CONFIG
 
-API = "https://www.okx.com/api/v5"
 SCHEMA = """CREATE TABLE IF NOT EXISTS positioning (
     source TEXT NOT NULL, inst TEXT NOT NULL, metric TEXT NOT NULL, period TEXT NOT NULL,
     ts INTEGER NOT NULL,          -- unix seconds UTC as reported by OKX
@@ -33,57 +32,19 @@ def cfg():
     return CONFIG.get("positioning") or {"enabled": True, "inst": "BTC-USDT-SWAP", "periods": ["5m", "1H", "4H", "1D"]}
 
 
-def _get(path, timeout=20):
-    req = urllib.request.Request(API + path, headers={"User-Agent": "Mozilla/5.0 btc-sentiment"})
-    d = json.load(urllib.request.urlopen(req, timeout=timeout))
-    if str(d.get("code")) != "0":
-        raise RuntimeError(f"OKX {path}: code {d.get('code')} {d.get('msg')}")
-    return d.get("data") or []
 
 
-def _upsert(con, rows):
-    con.executemany("INSERT INTO positioning(source,inst,metric,period,ts,value,fetched_utc) VALUES(?,?,?,?,?,?,?) "
-                    "ON CONFLICT(source,inst,metric,period,ts) DO UPDATE SET value=excluded.value, fetched_utc=excluded.fetched_utc", rows)
-    con.commit()
 
 
 def update(con, backfill=False, max_pages=None):
-    """Fetch the newest page (every cycle) or page back to the API limit (backfill=True). Returns rows written."""
-    c = cfg()
-    if not c.get("enabled", True):
-        return 0
-    con.executescript(SCHEMA)
-    inst, now, n = c.get("inst", "BTC-USDT-SWAP"), int(time.time()), 0
-    pages = max_pages or (60 if backfill else 1)
-    for per in c.get("periods", ["5m", "1H", "4H", "1D"]):
-        end = ""
-        for _ in range(pages):
-            d = _get(f"/rubik/stat/contracts/long-short-account-ratio-contract?instId={inst}&period={per}&limit=100" + (f"&end={end}" if end else ""))
-            if not d:
-                break
-            _upsert(con, [("okx", inst, "ls_account_ratio", per, int(t) // 1000, float(v), now) for t, v in d])
-            n += len(d); end = d[-1][0]
-            if len(d) < 100:
-                break
-            time.sleep(0.25)
-    after = ""
-    for _ in range(pages):
-        d = _get(f"/public/funding-rate-history?instId={inst}&limit=100" + (f"&after={after}" if after else ""))
-        if not d:
-            break
-        _upsert(con, [("okx", inst, "funding_realized", "8h", int(r["fundingTime"]) // 1000,
-                       float(r.get("realizedRate") or r.get("fundingRate")), now) for r in d])
-        n += len(d); after = d[-1]["fundingTime"]
-        if len(d) < 100:
-            break
-        time.sleep(0.25)
-    return n
+    """OKX 收集已永久停用，不連網、不寫入。"""
+    return 0
 
 
 def load(con, metric, period, start=None, end=None, inst=None):
     import pandas as pd
     con.executescript(SCHEMA)
-    q = "SELECT ts, value FROM positioning WHERE source='okx' AND inst=? AND metric=? AND period=?"
+    q = "SELECT ts, value FROM positioning WHERE 0 AND source='okx' AND inst=? AND metric=? AND period=?"  # OKX 歷史資料不再提供給發布內容
     p = [inst or cfg().get("inst", "BTC-USDT-SWAP"), metric, period]
     if start is not None:
         q += " AND ts >= ?"; p.append(int(start))

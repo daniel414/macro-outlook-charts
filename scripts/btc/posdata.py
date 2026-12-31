@@ -18,7 +18,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data" / "positioning2.db"
 UA = {"User-Agent": "curl/8.5", "Content-Type": "application/json"}
-OKX = "https://www.okx.com/api/v5/rubik/stat/contracts/"
 INST = "BTC-USDT-SWAP"
 
 
@@ -53,27 +52,8 @@ def put(con, rows):
 
 
 def okx(con, backfill):
-    eps = {"ls_account": "long-short-account-ratio-contract", "top_ls_account": "long-short-account-ratio-contract-top-trader",
-           "top_ls_position": "long-short-position-ratio-contract-top-trader", "oi": "open-interest-history"}
-    n = 0
-    for m, ep in eps.items():
-        for tf in ("1H", "4H", "1D"):
-            end = None
-            for _ in range(40 if backfill else 1):
-                url = f"{OKX}{ep}?instId={INST}&period={tf}&limit=100" + (f"&end={end}" if end else "")
-                d = get(url)["data"]
-                if not d:
-                    break
-                if m == "oi":   # [ts, oi contracts, oiCcy (BTC), oiUsd]
-                    rows = [("okx", "oi_usd", tf, int(r[0]) // 1000, float(r[3])) for r in d] + \
-                           [("okx", "oi_btc", tf, int(r[0]) // 1000, float(r[2])) for r in d]
-                else:
-                    rows = [("okx", m, tf, int(r[0]) // 1000, float(r[1])) for r in d]
-                put(con, rows); n += len(rows); end = d[-1][0]
-                if len(d) < 100:
-                    break
-                time.sleep(0.25)
-    return n
+    """OKX 收集已永久停用；保留函式名稱供舊呼叫端使用，不連網。"""
+    return 0
 
 
 def gate(con, backfill):
@@ -253,7 +233,7 @@ def main():
     ap.add_argument("--bfx-since", default="2024-01-01"); ap.add_argument("--only")
     a = ap.parse_args(); con = db(); ok = True
     import datetime as dt
-    jobs = {"okx": lambda: okx(con, a.backfill), "gate": lambda: gate(con, a.backfill), "bitget": lambda: bitget(con), "deribit": lambda: deribit(con), "kraken": lambda: kraken_daily(con), "binance_www": lambda: binance_www(con, a.backfill), "binance": lambda: binance(con),
+    jobs = {"gate": lambda: gate(con, a.backfill), "bitget": lambda: bitget(con), "deribit": lambda: deribit(con), "kraken": lambda: kraken_daily(con), "binance_www": lambda: binance_www(con, a.backfill), "binance": lambda: binance(con),
             "bitfinex": lambda: bitfinex(con, int(dt.datetime.fromisoformat(a.bfx_since).replace(tzinfo=dt.timezone.utc).timestamp() * 1000) if a.backfill else None)}
     # Bitfinex fetch off by default (Daniel／Manager 2026-11-17). File kept.
     # Re-enable: POSDATA_BITFINEX=1, or --only bitfinex for a one-off / backfill.
@@ -272,9 +252,6 @@ def main():
         return False
     for k, f in jobs.items():
         if a.only and k not in a.only.split(","):
-            continue
-        if k == "okx" and not (a.only and "okx" in a.only.split(",")):   # OKX 收集已停（2026-11-26 授權移除）；只在 --only okx 手動時才跑
-            print(f"[{time.strftime('%F %T')}] posdata okx: skipped (OKX collection off)", flush=True)
             continue
         if k == "bitfinex" and not _bfx_on():
             print(f"[{time.strftime('%F %T')}] posdata bitfinex: skipped (collect_bitfinex off)", flush=True)

@@ -456,7 +456,7 @@ def summary_opts():
     """Persistent switches for /btc 持倉摘要. Defaults follow the 11/17 cuts; file can flip a flag back."""
     d = {"omit_retail": True, "omit_bitfinex": True, "omit_consensus": True,
          "omit_binance_block": True, "omit_structure": True, "omit_price_source_text": True,
-         "omit_okx": False, "omit_cq": False}   # omit_okx／omit_cq：授權移除開關（2026-11-26），預設關
+         "omit_okx": True, "omit_cq": False}   # omit_okx／omit_cq：授權移除開關（2026-11-26），預設關
     path = os.path.join(HERE, "btc_summary.json")
     try:
         if os.path.isfile(path):
@@ -468,6 +468,7 @@ def summary_opts():
     for k, env in (("omit_okx", "BTC_OMIT_OKX"), ("omit_cq", "BTC_OMIT_CQ")):
         v = os.environ.get(env)
         if v not in (None, ""): d[k] = v.strip().lower() in ("1", "true", "yes", "on")
+    d["omit_okx"] = True   # 2027-01-01：OKX 已永久移除
     return d
 
 def _drop_section(text, title_pat):

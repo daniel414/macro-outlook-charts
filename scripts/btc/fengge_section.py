@@ -4,12 +4,13 @@ Rules: 1) trend filter = price vs 50-week MA + daily swing structure (HH/HL or L
 2) entry A = 0.5-0.618 retracement zone + 1H/4H reversal (false break reclaimed, double-bottom/top neckline retest);
    entry B = breakout then retest holds. 3) stop beyond the prior swing, T1 prior high/low, T2 fib extension 1.382-1.618.
 4) half off at T1, rest stop to entry. 5) counter-trend shorts down-weighted.
-Free public data: OKX BTC-USDT candles (1Wutc/1Dutc/4H/1H). Stdlib only.
+Free public data: spot_klines.py（Binance 優先，失敗沿用既有備援）。Stdlib only.
 Usage: fengge_section.py [--price 80780] [--json]  -> prints the section, or nothing on failure (exit 0)."""
 import json, os, re, sys, urllib.request
 
 def _lic(key, env):
     """授權開關（2026-11-26）：btc_summary.json 的 omit_okx／omit_cq，預設關；環境變數 BTC_OMIT_OKX／BTC_OMIT_CQ 可暫時覆蓋。"""
+    if key == "omit_okx": return True   # 2027-01-01：OKX 已永久移除，任何設定或環境變數都不能重新啟用
     v = os.environ.get(env)
     if v not in (None, ""): return v.strip().lower() in ("1", "true", "yes", "on")
     _d = os.path.dirname(os.path.abspath(__file__))
@@ -21,8 +22,6 @@ def _lic(key, env):
 _CACHE = {}
 TITLE = "【交易模型】"
 UA = {"User-Agent": "btc-fengge/1.0"}
-B = "https://www.okx.com/api/v5/market/"
-def _get(u, t=10): return json.load(urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=t))
 BN_IV = {"1Wutc": "1w", "1Dutc": "1d", "4H": "4h", "1H": "1h"}
 NEED = {"1Wutc": 50, "1Dutc": 300, "4H": 120, "1H": 72}   # analyse() 需要的已收根數
 def bars_bn(bar, n):
@@ -37,17 +36,7 @@ def spot_sources():
     return m.sources() if m else {}
 def bars(bar, n):
     """Closed bars oldest->newest as (ts,o,h,l,c), plus the live bar (or None)."""
-    if _lic("omit_okx", "BTC_OMIT_OKX"): return bars_bn(bar, n)
-    out, after = [], ""
-    while len(out) < n + 1:
-        d = _get(f"{B}{'history-candles' if after else 'candles'}?instId=BTC-USDT&bar={bar}&limit=100{after}")["data"]
-        if not d: break
-        out += d; after = f"&after={d[-1][0]}"
-    rows = [(int(r[0]), *map(float, r[1:5]), r[8]) for r in out]
-    rows.sort(key=lambda r: r[0])
-    live = rows[-1][:5] if rows and rows[-1][5] == "0" else None
-    closed = [r[:5] for r in rows if r[5] == "1"]
-    return closed[-n:], live
+    return bars_bn(bar, n)
 def pivots(b, k):
     """Fractal swing highs/lows (k bars each side): lists of (idx, price)."""
     H, L = [], []

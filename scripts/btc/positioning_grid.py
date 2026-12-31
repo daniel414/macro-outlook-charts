@@ -30,6 +30,7 @@ TZ = ZoneInfo("Asia/Taipei")
 
 def _lic(key, env):
     """授權開關（2026-11-26）：btc_summary.json 的 omit_okx／omit_cq，預設關；環境變數 BTC_OMIT_OKX／BTC_OMIT_CQ 可暫時覆蓋。"""
+    if key == "omit_okx": return True   # 2027-01-01：OKX 已永久移除，任何設定或環境變數都不能重新啟用
     v = os.environ.get(env)
     if v not in (None, ""): return v.strip().lower() in ("1", "true", "yes", "on")
     _d = os.path.dirname(os.path.abspath(__file__))
@@ -86,15 +87,8 @@ def _maxts(con, src, metric, tf):
 
 def freshen(tf, fails):
     """Refresh OKX funding live every run; refetch any OI/funding source whose newest row is stale (free public APIs)."""
-    if not NO_OKX:
-        try:
-            from btcsent.positioning import update as okx_update
-            okx_update(pos_con(), max_pages=1)
-        except Exception as e:
-            fails.append(f"okx_funding_refresh: {e!r}")
     now = time.time(); con = sqlite3.connect(PDB, timeout=60)
-    checks = {"okx": [("oi_usd", tf)], "gate": [("oi_usd", tf), ("funding", tf)]}
-    if NO_OKX: checks.pop("okx")
+    checks = {"gate": [("oi_usd", tf), ("funding", tf)]}
     need = [src for src, ms in checks.items()
             if any(now - _maxts(con, src, m, t) > (SNAP_MAX if t == "snap" else tf_max(t)) for m, t in ms)]
     con.close()
@@ -104,7 +98,7 @@ def freshen(tf, fails):
             pc = PD.db()
             for src in need:
                 try:
-                    {"okx": lambda: PD.okx(pc, False), "gate": lambda: PD.gate(pc, False)}[src]()
+                    {"gate": lambda: PD.gate(pc, False)}[src]()
                 except Exception as e:
                     fails.append(f"{src}_refetch: {e!r}")
             pc.close()
@@ -340,11 +334,7 @@ def draw_leverage_stack_cell(ax):
     days = 10.0
     hours = int(days * 24)
     # v4：完整 OHLC + 合約 CVD 僅原始 taker
-    try:
-        if NO_OKX: raise RuntimeError("omit_okx")
-        candles, _pm = L.fetch_okx_perp_candles(hours + 5)
-    except Exception:
-        candles, _pm = src("price", lambda: L.fetch_bn_spot_ohlc(hours + 5), ([], {}))
+    candles, _pm = src("price", lambda: L.fetch_bn_spot_ohlc(hours + 5), ([], {}))
     price_by_ts = {int(c["ts"]): float(c["c"]) for c in candles}
     if candles:
         start_ts = candles[0]["ts"]; end_ts = candles[-1]["ts"] + 3600

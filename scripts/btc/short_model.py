@@ -8,7 +8,7 @@
 未結構脫離時沿用同一套劇本，只更新現價與距觸發價距離。
 結構脫離時才重算主區間與劇本，並寫出脫離原因。
 
-K 線：一律由共用模組 spot_klines.py 抓（api.binance.com → data-api.binance.vision → OKX BTC-USDT → Bitstamp btcusd）。
+K 線：一律由共用模組 spot_klines.py 抓（api.binance.com → data-api.binance.vision → Bitstamp btcusd）。
 不准碰 fapi，不用 proxy／VPN／偽裝地區。來源名稱只進 stderr 與內部欄位，不進公開文字。
 
 輸出（預設）／workspace/btc-sentiment/out/short_model_trial/：
