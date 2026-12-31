@@ -7,10 +7,16 @@ cd "$(dirname "$0")"
 export TZ=Asia/Taipei
 REPO=https://github.com/daniel414/macro-outlook-charts.git
 TMP=/tmp/selfheal_repo
-SYNC="btc_structure.py ls_section.py posdata.py positioning_grid.py range_body.py cq_consensus.py whale_delta_chart.py fengge_section.py selfheal.sh chainlink_price.py leverage_cvd.py spot_klines.py"
+SYNC="btc_structure.py ls_section.py posdata.py positioning_grid.py range_body.py cq_consensus.py whale_delta_chart.py fengge_section.py selfheal.sh chainlink_price.py leverage_cvd.py spot_klines.py ensure_collector.sh sched/collector_watchdog.py collect_loop.sh run_collect.sh"
 LOCALONLY="publish_btc.py config.json"   # repo copy is the GitHub Actions fallback / older calibration: restore only if missing
 fixed=(); diff=(); warn=0
 w(){ echo "WARN selfheal: $*"; warn=1; }
+# 還原單一檔案：先寫暫存檔再改名，中斷時不會留下半個檔案；.sh 補上執行權限
+restore(){
+  mkdir -p "$(dirname "$2")" && cp "$1" "$2.selfheal.tmp" || { rm -f "$2.selfheal.tmp"; return 1; }
+  case "$2" in *.sh) chmod +x "$2.selfheal.tmp" || return 1;; esac
+  mv -f "$2.selfheal.tmp" "$2"
+}
 # charts repo still holds large historical btc/*.jpg (~500MB tarball); full clone hangs/times out on this box.
 # Sparse + blobless fetch of scripts/btc only (~2MB) — same approach Actions checkout uses.
 rm -rf "$TMP"
@@ -22,7 +28,7 @@ fi
 R="$TMP/scripts/btc"
 for f in $SYNC $LOCALONLY; do
   if [ ! -f "$f" ]; then
-    if [ -f "$R/$f" ]; then cp "$R/$f" "$f" && fixed+=("restored:$f") || w "restore $f failed"
+    if [ -f "$R/$f" ]; then restore "$R/$f" "$f" && fixed+=("restored:$f") || w "restore $f failed"
       case " $LOCALONLY " in *" $f "*) w "$f restored from repo fallback copy; check it";; esac
     else w "$f missing and not in repo"; fi
   elif [ -f "$R/$f" ] && ! case " $LOCALONLY " in *" $f "*) true;; *) false;; esac; then
@@ -88,8 +94,30 @@ tz=$(date +%Z%z); [ "$tz" = "CST+0800" ] || w "TZ is $tz (expected CST+0800)"
 if [ "$(readlink -f /etc/localtime)" != "/usr/share/zoneinfo/Asia/Taipei" ]; then
   (sudo -n ln -sf /usr/share/zoneinfo/Asia/Taipei /etc/localtime 2>/dev/null && fixed+=("system-tz")) || w "system tz not Asia/Taipei (script uses TZ env)"
 fi
-pid=$(cat data/.collect_loop.pid 2>/dev/null)
-if ! { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }; then ./ensure_collector.sh >/dev/null 2>&1; fixed+=("collector-restarted"); fi
-pid=$(cat data/.collect_loop.pid 2>/dev/null); kill -0 "$pid" 2>/dev/null || w "collector not running"
+# 收集器停止或卡住都交給看門狗檢查一次：由它記下重啟前最後資料時間、重啟並寫 mech 告警
+# --source selfheal 的 check 會把這裡的環境轉交給收集器（每小時 onchain watch 需要）；install／daemon 一律清理環境
+WD=sched/collector_watchdog.py
+cw=$(/usr/bin/python3 -I "$WD" check --source selfheal 2>&1); cwline=$(grep -m1 '^CHECK ' <<<"$cw")
+case "$cwline" in
+  "CHECK ok "*) ;;
+  "CHECK replaced "*) fixed+=("collector-env-restored");;
+  "CHECK envbusy "*) echo "SELFHEAL note: ${cwline#CHECK envbusy }";;
+  "CHECK restarted "*) fixed+=("collector-restarted");;
+  "CHECK nodata "*) fixed+=("collector-restarted"); w "收集器停擺後已啟動，尚未確認新資料";;
+  "CHECK hold "*|"CHECK grace "*|"CHECK waiting "*|"CHECK failed "*) w "收集器檢查：${cwline#CHECK }";;
+  *) w "看門狗檢查沒有結果（$(tail -n 1 <<<"$cw" | cut -c1-200)）"
+     # 看門狗本身不可用時的後備：維持原本的重啟行為，但不會有停擺告警
+     if [ ! -e data/maint_hold ] && [ ! -e maint_hold ] && ! ./ensure_collector.sh --find >/dev/null 2>&1; then
+       ./ensure_collector.sh >/dev/null 2>&1 && fixed+=("collector-restarted")
+     fi;;
+esac
+pid=$(./ensure_collector.sh --find 2>/dev/null) || w "collector not running"
+iw=$(/usr/bin/python3 "$WD" install 2>&1); iwline=$(grep -m1 '^INSTALL ' <<<"$iw")
+case "$iwline" in
+  "INSTALL already "*) ;;
+  "INSTALL started "*) fixed+=("watchdog-started");;
+  "INSTALL replaced "*) fixed+=("watchdog-restarted");;
+  *) w "看門狗未執行（$(tail -n 1 <<<"${iwline:-$iw}" | cut -c1-200)）";;
+esac
 [ ${#diff[@]} -gt 0 ] && echo "SELFHEAL note: local differs from repo (not overwritten): ${diff[*]}"
 echo "SELFHEAL $([ $warn = 0 ] && echo OK || echo WARN) tz=$tz collector=${pid:-none} fixed=[${fixed[*]}] differ=[${diff[*]}]"

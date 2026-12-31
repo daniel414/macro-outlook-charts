@@ -8,7 +8,7 @@
 正常時不寫 flag、不通知。不推 LINE、不用網路通知。
 其他：tick --dry-run 不做事；各工作可手動 `mech_jobs.py run <job> --scratch DIR` 寫到 scratch，不動正式 state／DB。
 檢查 flag：`mech_jobs.py check`（沒有異常時只印 NO_ALERT）；`mech_jobs.py ack` 清掉已處理的異常。"""
-import argparse, json, os, shutil, sqlite3, subprocess, sys, time, datetime as dt
+import argparse, contextlib, fcntl, json, os, shutil, sqlite3, subprocess, sys, time, datetime as dt
 ROOT = "/workspace/btc-sentiment"
 PY_ = os.path.join(ROOT, ".venv/bin/python")
 STATE = os.path.join(ROOT, "state")
@@ -30,13 +30,21 @@ def load(p, d):
 def save(p, o):
     tmp = p + ".tmp"; json.dump(o, open(tmp, "w"), ensure_ascii=False, indent=1); os.replace(tmp, p)
 
+@contextlib.contextmanager
+def alerts_lock(alerts_path=None):
+    """告警檔讀改寫的共用鎖（同目錄 mech_alerts.lock）；collector_watchdog.py 也用同一個鎖，避免互相蓋掉告警。"""
+    with open(os.path.join(os.path.dirname(os.path.abspath(alerts_path or ALERTS)), "mech_alerts.lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
 def add_alert(job, msg, detail=None, alerts_path=ALERTS, flag_path=FLAG):
-    a = load(alerts_path, {"open": []})
-    key = f"{job}|{msg}"
-    if any(x.get("key") == key for x in a["open"]):
-        return
-    a["open"].append({"key": key, "job": job, "at": dt.datetime.now().strftime("%m/%d %H:%M (UTC+8)"), "msg": msg, "detail": detail})
-    save(alerts_path, a); open(flag_path, "w").write(dt.datetime.now().isoformat())
+    with alerts_lock(alerts_path):
+        a = load(alerts_path, {"open": []})
+        key = f"{job}|{msg}"
+        if any(x.get("key") == key for x in a["open"]):
+            return
+        a["open"].append({"key": key, "job": job, "at": dt.datetime.now().strftime("%m/%d %H:%M (UTC+8)"), "msg": msg, "detail": detail})
+        save(alerts_path, a); open(flag_path, "w").write(dt.datetime.now().isoformat())
 
 def run(cmd, timeout=1200, cwd=ROOT):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
@@ -116,6 +124,21 @@ def tick():
             do_job(job)
             runs = load(RUNS, {}); runs.setdefault(job, {})["day"] = today; save(RUNS, runs)
 
+def ensure_watchdog():
+    """補回只有看門狗停止的情況。只在正式目錄執行；不帶金鑰；任何失敗只記 log，不影響 tick。"""
+    try:
+        here = os.path.dirname(os.path.realpath(__file__)); wd = os.path.join(here, "collector_watchdog.py")
+        if here != os.path.join(os.path.realpath(ROOT), "sched") or not os.path.isfile(wd): return
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "SHELL") if os.environ.get(k)}
+        env["TZ"] = "Asia/Taipei"
+        r = subprocess.run(["/usr/bin/python3", "-I", wd, "install"], cwd="/", env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, errors="replace", timeout=180)
+        out = (r.stdout.strip() or r.stderr.strip())[-300:]
+        if r.returncode != 0 or not out.startswith("INSTALL already"): log(f"看門狗補回 exit {r.returncode} {out}")
+    except Exception as e:
+        try: log(f"看門狗補回失敗 {type(e).__name__}: {e}")
+        except Exception: pass
+
 def check():
     a = load(ALERTS, {"open": []})
     if not a["open"] or not os.path.exists(FLAG):
@@ -126,15 +149,20 @@ def check():
     return 1
 
 def ack():
-    save(ALERTS, {"open": [], "acked_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M")})
-    for p in (FLAG, BREAKOUT):
-        if os.path.exists(p): os.remove(p)
+    with alerts_lock(ALERTS):
+        save(ALERTS, {"open": [], "acked_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M")})
+        for p in (FLAG, BREAKOUT):
+            if os.path.exists(p): os.remove(p)
     print("ACKED")
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("cmd", choices=["tick", "run", "check", "ack"]); ap.add_argument("job", nargs="?")
     ap.add_argument("--scratch"); a = ap.parse_args()
-    if a.cmd == "tick": tick()
+    if a.cmd == "tick":
+        # 放在這裡而不是 tick() 內：測試 import 後直接呼叫 tick() 不會啟動正式看門狗；tick 拋例外時仍會補回，例外照常往外傳
+        try: tick()
+        finally:
+            if not a.scratch: ensure_watchdog()
     elif a.cmd == "run": do_job(a.job, a.scratch)
     elif a.cmd == "check": sys.exit(check())
     elif a.cmd == "ack": ack()
