@@ -1106,7 +1106,8 @@ def long_text_macro(st: dict, macro: dict, cal: dict) -> str:
         act.append(_broken_low_tail(st, "週線或月線已經收盤跌破這個低點，底部作廢"))
     else:
         if cal.get("window_open") and cal.get("window_label"):
-            act.append(f"先看這個低點在 {cal['window_label']}以前能否守住；守住的話，明年就先把它當成較高的低點來看。")
+            future = "之後" if cal.get("window_end") and now_tp().year >= cal["window_end"].year else "明年"
+            act.append(f"先看這個低點在 {cal['window_label']}以前能否守住；守住的話，{future}就先把它當成較高的低點來看。")
         else:
             act.append("弱勢窗口已經過了，這個低點若還守住，就先把它當成較高的低點來看。")
         act.append(_broken_low_tail(st, "週線或月線收盤跌破這個低點，底部就作廢"))
@@ -1272,6 +1273,14 @@ def generate(out: Path, no_cache: bool = False, style: str | None = None, price:
     # 輕微修整：避免「下面。週線」漏空格已用句號；去掉「；。」並排
     mid = re.sub(r"；。", "。", mid)
     long = re.sub(r"；。", "。", long)
+    # 當月月份若與同段其他月份重複，改用「本月」表述；檢查本身維持不變
+    mo_now = now_tp().month
+    month_phrase = f"月線 {mo_now} 月還沒收完"
+    if month_phrase in long:
+        figs = [_normalize_num(x) for x in extract_figures(long)]
+        if figs.count(str(mo_now)) > 1:
+            long = long.replace(month_phrase, "本月月線還沒收完", 1)
+
     chk = self_check(mid, long)
     fc = "【中期】\n" + mid.strip() + "\n\n【長期】\n" + long.strip() + "\n"
     payload = {
