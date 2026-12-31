@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""/btc 橫式卡片：大戶淨部位（card_whale）、短期持有者成本（card_sth）、現貨和合約誰在買（card_flow）。
+"""/btc 橫式卡片：大戶淨部位（card_whale）、短期持有者成本（card_sth）、合約買賣和未平倉量（card_flow）。
+
+2027-01-01：card_flow 拿掉現貨那一半（原本的現貨主動買賣來源依授權規則要移除，且找不到條款明確允許公開展示的免費替代來源），
+只畫合約每日買賣差和未平倉量，不再抓任何現貨主動買賣資料。
 
   btc_cards.py --stamp 20261229_1420 [--out-dir out/publish] [--skip-venue binance] [--whale-stdin < hl-whale-btc-net.json]
 
@@ -9,7 +12,7 @@
 大戶卡例外：資料由呼叫端抓好從 stdin 傳入（與文字段同一份），沒有傳入或檢查不過就不產這張卡，另外兩張照舊。
 stdout 最後一行：CARDS_JSON [{"id","title","subtitle","image"(本機路徑),"order"}, ...]。
 
-驗收用開關（預設關閉）：BTC_CARDS_BLOCK_BINANCE=1 模擬 Binance 被擋；BTC_CARDS_SPOT_FAIL=1 模擬現貨來源失敗。
+驗收用開關（預設關閉）：BTC_CARDS_BLOCK_BINANCE=1 模擬 Binance 被擋。
 """
 import argparse, json, math, os, sqlite3, sys, time, traceback, urllib.request
 from datetime import datetime, timedelta, timezone
@@ -31,17 +34,15 @@ DB = ROOT / "data" / "positioning2.db"
 # 正式專案在 ROOT/onchain/site_data；GitHub Actions 備援的 repo 裡是 scripts/btc 與 scripts/onchain 並列
 SITE_DIRS = (ROOT / "onchain" / "site_data", ROOT.parent / "onchain" / "site_data")
 GATE_URL = "https://api.gateio.ws/api/v4/futures/usdt/contract_stats?contract=BTC_USDT&interval=1h"
-SPOT_URL = "https://www.okx.com/api/v5/rubik/stat/taker-volume?ccy=BTC&instType=SPOT&period="
 GATE_DAYS = 175          # 超過 180 天 API 會失敗
 FETCH_BUDGET = 75        # 每個來源最多花幾秒
 QUANTO = 0.0001
 VENUES = ("binance", "gate", "bitget", "deribit")   # 未平倉量來源的優先順序
 SUB_WHALE = "大戶 BTC 淨部位，綠色是淨多，紅色是淨空，白線是 BTC 價格"
 SUB_STH = "BTC 價格和短期持有者成本，也就是近期買家的平均成本，以及上下區間"
-SUB_FLOW = "近 30 天 BTC 現貨和合約的每日買賣差，以及未平倉量；色帶是過去 90 天的正常範圍"
+SUB_FLOW = "近 30 天 BTC 合約的每日買賣差，以及未平倉量；色帶是過去 90 天的正常範圍"
 
 UTC = timezone.utc
-TZ = timezone(timedelta(hours=8))
 
 DPI = 150
 LW = 1.5 * 72 / DPI
@@ -178,35 +179,6 @@ def fetch_gate(now):
     if not by or end - max(by) > 6 * 3600:
         raise ValueError("合約統計沒有最新資料")
     return [by[k] for k in sorted(by)]
-
-def fetch_spot(period, now, max_age):
-    d = get_json(SPOT_URL + period, time.time() + FETCH_BUDGET / 2)
-    rows = d.get("data") if isinstance(d, dict) and str(d.get("code")) == "0" else None
-    if not rows:
-        raise ValueError(f"現貨主動買賣 {period} 沒有資料：{str(d)[:120]}")
-    if now.timestamp() - max(int(r[0]) for r in rows) / 1000 > max_age:
-        raise ValueError(f"現貨主動買賣 {period} 沒有最新資料")
-    return rows
-
-def load_spot(now):
-    """現貨每日主動買賣差（BTC）。1H 畫近 30 天，1D 只用來估計正常範圍。"""
-    if flag("BTC_CARDS_SPOT_FAIL"):
-        raise RuntimeError("BTC_CARDS_SPOT_FAIL=1，模擬現貨來源失敗")
-    return parse_spot(fetch_spot("1H", now, 6 * 3600), fetch_spot("1D", now, 3 * 86400))
-
-def parse_spot(hourly, days):
-    daily = {}
-    for r in hourly:
-        d = day_of_utc(int(r[0]) // 1000)
-        sell, buy = float(r[1]), float(r[2])
-        daily[d] = daily.get(d, 0.0) + (buy - sell)
-    # 歷史日資料的日期是台北日，只用來估計正常範圍的波動，不拿來畫近 30 天。
-    hist = []
-    for r in days:
-        sell, buy = float(r[1]), float(r[2])
-        hist.append((datetime.fromtimestamp(int(r[0]) // 1000, TZ).date(), buy - sell))
-    hist.sort()
-    return {"daily_btc": daily, "hist_btc": hist}
 
 def parse_perp(rows):
     """合約每日主動買賣差（美元）：張數差 × 每張 BTC × 標記價。"""
@@ -452,40 +424,13 @@ def sth_conclusion(cost):
         return "價格仍在短期持有者成本之下"
     return "價格仍在短期持有者成本之上"
 
-def flow_conclusion(spot_cum, perp_cum, spot_ok, perp_ok, spot_lim=None, perp_lim=None):
-    if not spot_ok and not perp_ok:
-        return "現貨和合約買賣力道暫無資料"
-    def side(v):
-        if v is None or not np.isfinite(v):
-            return None
-        if abs(v) < 1e-9:
-            return 0
-        return 1 if v > 0 else -1
-    s = side(spot_cum) if spot_ok else None
-    p = side(perp_cum) if perp_ok else None
-    if s not in (None, 0) and spot_lim is not None and abs(spot_cum) < spot_lim:
-        s = 0
-    if p not in (None, 0) and perp_lim is not None and abs(perp_cum) < perp_lim:
-        p = 0
-    if s is None and p is None:
-        return "現貨和合約買賣力道暫無資料"
-    if s is None:
-        if p > 0: return "合約近 30 天偏向買"
-        if p < 0: return "合約近 30 天偏向賣"
+def flow_conclusion(perp_cum, perp_ok, perp_lim=None):
+    """只看合約（2027-01-01 起不畫現貨）。"""
+    if not perp_ok or perp_cum is None or not np.isfinite(perp_cum):
+        return "合約買賣力道暫無資料"
+    if abs(perp_cum) < 1e-9 or (perp_lim is not None and abs(perp_cum) < perp_lim):
         return "合約近 30 天買賣大致相當"
-    if p is None:
-        if s > 0: return "現貨近 30 天偏向買"
-        if s < 0: return "現貨近 30 天偏向賣"
-        return "現貨近 30 天買賣大致相當"
-    if s > 0 and p < 0:
-        return "現貨在買，合約在賣"
-    if s < 0 and p > 0:
-        return "合約在買，現貨在賣"
-    if s > 0 and p > 0:
-        return "現貨和合約近 30 天都偏向買"
-    if s < 0 and p < 0:
-        return "現貨和合約近 30 天都偏向賣"
-    return "現貨和合約近 30 天買賣大致相當"
+    return "合約近 30 天偏向買" if perp_cum > 0 else "合約近 30 天偏向賣"
 
 def whale_paths(x, y, est):
     """淨部位線拆成連續線段，回傳 [(點清單, 顏色, 是否初估)]。
@@ -610,14 +555,6 @@ def draw_sth(cost):
              fontsize=12, color=MUTED, va="bottom")
     return fig, title
 
-def daily_usd(series_btc, price_by_day):
-    out = {}
-    for d, v in series_btc.items():
-        px = price_by_day.get(d)
-        if px:
-            out[d] = v * px
-    return out
-
 def range_state(v, lo, hi):
     if not (np.isfinite(v) and np.isfinite(lo) and np.isfinite(hi)):
         return None
@@ -666,37 +603,33 @@ def oi_change_band(hist, days):
         actual.append(v / base - 1 if base and v else np.nan)
     return np.array(lo), np.array(hi), np.array(actual)
 
-def draw_flow(spot, perp, oi, price_by_day, now):
+def draw_flow(perp, oi, now):
     fig = new_fig()
     end = now.astimezone(UTC).date()
     days = window_days(end, 30)
     x = np.array([dnum(d) for d in days])
 
-    spot_daily = daily_usd(spot["daily_btc"], price_by_day) if spot else {}
     perp_daily = dict(perp["daily_usd"]) if perp else {}
-    spot_cum = cumulative(days, spot_daily) if spot else np.array([])
     perp_cum = cumulative(days, perp_daily) if perp else np.array([])
-    spot_last = next((v for v in reversed(spot_cum) if np.isfinite(v)), None) if len(spot_cum) else None
     perp_last = next((v for v in reversed(perp_cum) if np.isfinite(v)), None) if len(perp_cum) else None
     def noise(daily):
         vals = [daily[d] for d in days if d in daily]
         if len(vals) < 10:
             return None
         return float(np.sqrt(len(vals)) * np.std(vals, ddof=1))
-    title = flow_conclusion(spot_last, perp_last, bool(spot), bool(perp), noise(spot_daily), noise(perp_daily))
+    title = flow_conclusion(perp_last, bool(perp), noise(perp_daily))
     titles(fig, title, SUB_FLOW)
 
-    if not spot and not perp and not oi:
+    if not perp and not oi:
         ax = fig.add_axes([0.07, 0.10, 0.86, 0.64])
-        empty(ax, "暫無資料", "現貨、合約和未平倉量都沒有可用資料")
-        return fig, title, {"spot_cum": None, "perp_cum": None}
+        empty(ax, "暫無資料", "合約和未平倉量都沒有可用資料")
+        return fig, title, {"perp_cum": None}
 
     items = []
-    if spot: items.append((SPOT, "現貨"))
     if perp: items.append((PERP, "合約"))
     if oi: items.append((OI, "未平倉量"))
     items.extend([(TEXT, "離開正常範圍")])
-    if spot or perp or oi:
+    if perp or oi:
         items.append((TEXT, "回到正常範圍"))
     dot_legend(fig, items)
 
@@ -723,23 +656,14 @@ def draw_flow(spot, perp, oi, price_by_day, now):
         mark_transitions(ax, x, y, lo, hi, color, previous)
         last = next((v for v in reversed(y) if np.isfinite(v)), None)
         if last is not None:
-            end_label(ax, x[-1], last, f"{name} {last/1e8:+,.1f} 億", color, dy=12 if name == "現貨" else -12)
+            end_label(ax, x[-1], last, f"{name} {last/1e8:+,.1f} 億", color, dy=-12)
         drew = True
         return last
 
-    spot_hist = {}
-    if spot:
-        for d, v in spot["hist_btc"]:
-            px = price_by_day.get(d)
-            if px:
-                spot_hist[d] = v * px
-    add(spot_daily, spot_hist, SPOT, "現貨")
     add(perp_daily, perp_daily, PERP, "合約")
     if not drew:
-        empty(ax, "暫無資料", "現貨和合約買賣力道都沒有可用資料")
+        empty(ax, "暫無資料", "合約買賣力道沒有可用資料")
     else:
-        if not spot:
-            ax.text(0.01, 0.94, "現貨暫無資料", transform=ax.transAxes, color=MUTED, fontsize=13, va="top")
         if not perp:
             ax.text(0.01, 0.82, "合約暫無資料", transform=ax.transAxes, color=MUTED, fontsize=13, va="top")
         ax.axhline(0, color="#d5dbe6", lw=LW, zorder=1)
@@ -790,7 +714,7 @@ def draw_flow(spot, perp, oi, price_by_day, now):
     ax2.set_xlim(x[0] - 0.6, x[-1] + 0.6)
     ax2.set_xticks([dnum(d) for d in days[1::5]])
     ax2.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d", tz=UTC))
-    return fig, title, {"spot_cum": spot_last, "perp_cum": perp_last, "oi": oi["venue"] if oi else None}
+    return fig, title, {"perp_cum": perp_last, "oi": oi["venue"] if oi else None}
 
 def save(fig, path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -812,21 +736,17 @@ def load_all(now, skip=()):
     chain = attempt("鏈上價格", lambda: load_site("btc-daily.json"), {})
     price = {**chain, **kr}
     cost = attempt("短期持有者成本", lambda: load_cost(load_site("bv-sth-realized.json"), chain, kr))
-    spot = attempt("現貨", lambda: load_spot(now))
-    if spot and not any(d in price for d in spot["daily_btc"]):
-        warn("現貨", "沒有可換算美元的價格")
-        spot = None
     perp = attempt("合約", lambda: parse_perp(fetch_gate(now)))
     oi = attempt("未平倉量", lambda: load_oi_long(DB, now, blocked))
-    return cost, spot, perp, oi, price
+    return cost, perp, oi, price
 
 def build(stamp, out_dir, now=None, skip=(), whale=None):
     """產生大戶卡（whale 有可用資料時）與另外兩張卡，回傳描述清單；order 依實際有的卡從 1 起算。單張畫圖出錯就改畫該張的「暫無資料」版；連那樣都失敗才略過該張。"""
     now = now or datetime.now(UTC)
-    cost, spot, perp, oi, price = load_all(now, skip)
+    cost, perp, oi, price = load_all(now, skip)
     specs = (
         ("card_sth", SUB_STH, lambda: draw_sth(cost), lambda: draw_sth(None)),
-        ("card_flow", SUB_FLOW, lambda: draw_flow(spot, perp, oi, price, now), lambda: draw_flow(None, None, None, {}, now)),
+        ("card_flow", SUB_FLOW, lambda: draw_flow(perp, oi, now), lambda: draw_flow(None, None, now)),
     )
     cards = []
     if whale is not None:   # 大戶卡沒有「暫無資料」版：資料或繪圖失敗就不放
@@ -852,7 +772,7 @@ def build(stamp, out_dir, now=None, skip=(), whale=None):
                 plt.close("all")
                 warn(f"{cid} 繪圖", e)
                 traceback.print_exc()
-    print("CARDS_SOURCES", json.dumps({"cost": bool(cost), "spot": bool(spot), "perp": bool(perp), "oi": oi["venue"] if oi else None}), file=sys.stderr)
+    print("CARDS_SOURCES", json.dumps({"cost": bool(cost), "perp": bool(perp), "oi": oi["venue"] if oi else None}), file=sys.stderr)
     return cards
 
 def main():

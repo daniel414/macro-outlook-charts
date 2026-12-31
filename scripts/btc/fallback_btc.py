@@ -60,28 +60,6 @@ def staleness(cur, now=None):
 
 
 # ---------- data bootstrap (same sources and row formats as the box collector) ----------
-def okx_recent(con, pages):
-    """posdata.okx() limited to the pages the 4H/180-bar grid and the 1D whale value need (posdata.okx has only 1 or 40 pages)."""
-    import posdata as PD
-    eps = {"ls_account": "long-short-account-ratio-contract", "top_ls_account": "long-short-account-ratio-contract-top-trader",
-           "top_ls_position": "long-short-position-ratio-contract-top-trader", "oi": "open-interest-history"}
-    n = 0
-    for m, ep in eps.items():
-        for tf, np_ in pages.items():
-            end = None
-            for _ in range(np_):
-                d = PD.get(f"{PD.OKX}{ep}?instId={PD.INST}&period={tf}&limit=100" + (f"&end={end}" if end else ""))["data"]
-                if not d: break
-                if m == "oi":
-                    rows = [("okx", "oi_usd", tf, int(r[0]) // 1000, float(r[3])) for r in d] + [("okx", "oi_btc", tf, int(r[0]) // 1000, float(r[2])) for r in d]
-                else:
-                    rows = [("okx", m, tf, int(r[0]) // 1000, float(r[1])) for r in d]
-                PD.put(con, rows); n += len(rows); end = d[-1][0]
-                if len(d) < 100: break
-                time.sleep(0.25)
-    return n
-
-
 def bootstrap():
     data = os.path.join(HERE, "data"); os.makedirs(data, exist_ok=True)
     for f in ("positioning2.db", "macro.db"):
@@ -91,7 +69,7 @@ def bootstrap():
     shutil.copy(os.path.join(HERE, "seed", "macro.db"), os.path.join(data, "macro.db"))                # FRED CBBTCUSD + blockchain.info (static history)
     import posdata as PD
     con = PD.db(); now = int(time.time()); fails = []
-    jobs = ([] if NO_OKX else [("okx", lambda: okx_recent(con, {"1H": 1, "4H": 2, "1D": 1}))]) + [
+    jobs = [   # OKX 收集已停（2026-11-26 授權移除；2027-01-01 連程式碼一起拿掉）
             ("gate", lambda: PD.gate(con, True)),
             ("bitget", lambda: PD.bitget(con)),           # 【多空比】 Bitget 1H + OI snapshot (exchange order by OI)
             ("kraken", lambda: PD.kraken_daily(con)),
@@ -104,11 +82,6 @@ def bootstrap():
         except Exception as e:
             fails.append(k); log(f"bootstrap {k} FAILED: {e!r}")
             if k == "binance_www": log("bootstrap binance_www FALLBACK: using data.binance.vision daily dumps only (1-2 day lag); /btc shows 截至")
-    if not NO_OKX:
-        from btcsent import positioning as BP
-        t = time.time()
-        try: log(f"bootstrap okx funding/positioning: {BP.update(BP.pos_con())} rows in {time.time()-t:.1f}s")
-        except Exception as e: fails.append("okx_funding"); log(f"bootstrap okx funding FAILED: {e!r}")
     return fails
 
 
@@ -136,32 +109,13 @@ def summary(j, when, ai):
     g = j.get; pct, f1, busd, DIV = P.pct, P.f1, P.busd, P.DIV
     px = f"BTC {g('btc'):,.0f}" if g("btc") else "BTC -"
     def sec(*lines): return ["", DIV, *lines]
-    w = g("巨鯨散戶差_okx_4H")
-    whale = f"・巨鯨散戶差：OKX {f1(w, 2)}（數字越負，大戶比散戶越偏空）" if w is not None else "・巨鯨散戶差：OKX -"
+    # 授權移除 OKX（2026-11-26）：只放 Gate；【大戶】由 add_rvw 同款 ls_section 補齊
     L = ["BTC 持倉數據", f"{when.strftime('%Y.%m.%d %H:%M')}｜{px}"]
-    if NO_OKX:   # 授權移除 OKX：只放 Gate；【大戶】由 add_rvw 同款 ls_section 補齊
-        L = ["BTC 持倉數據", f"{when.strftime('%Y.%m.%d %H:%M')}｜{px}"]
-        L += sec("【大戶】", f"・大戶持倉：Gate {pct(g('多空差值_gate_大戶持倉'))}", f"・大戶帳戶：Gate {pct(g('多空差值_gate_大戶帳戶'))}",
-                 "・定義：Binance 保證金前 20%；Gate/Bitget 未公開。")
-        L += sec("【未平倉量】", "・" + "｜".join(([f"Binance {busd(g('binance_未平倉_usd'))}"] if g("binance_未平倉_usd") is not None else []) + [f"Gate {busd(g('未平倉_gate_usd'))}"]))
-        if g("資金費率_gate_pct") is not None: L += sec("【資金費率】", f"・Gate 每 8h {pct(g('資金費率_gate_pct'),4)}")
-        return P.add_notes(P.strip_hl(P.add_rvw(P.EMOJI.sub("", "\n".join(L))[:4900])))
-    blk = ["【散戶 vs 大戶】", ai.get("散戶", "散戶"),
-           f"・全體帳戶：OKX {pct(g('多空差值_全部_okx'))}｜Gate {pct(g('多空差值_全部_gate'))}", "",
-           ai.get("大戶", "大戶"),
-           f"・大戶持倉：OKX {pct(g('多空差值_okx_大戶持倉'))}｜Gate {pct(g('多空差值_gate_大戶持倉'))}",
-           f"・大戶帳戶：OKX {pct(g('多空差值_okx_大戶帳戶'))}｜Gate {pct(g('多空差值_gate_大戶帳戶'))}", whale]
-    if ai.get("解讀"): blk += ["", ai["解讀"]]
-    L += sec(*blk)
-    L += sec("【未平倉量】", "・" + "｜".join([f"OKX {busd(g('未平倉_okx_usd'))}", f"Gate {busd(g('未平倉_gate_usd'))}"]))
-    L += sec("【資金費率】", f"・每 8h：OKX {pct(g('資金費率_okx_8h_pct'),4)}｜Gate {pct(g('資金費率_gate_pct'),4)}")
-    L += sec("【Bitfinex 槓桿】", f"・{pct(g('多空差值_bitfinex_pct'),2)}｜多 {g('bitfinex_多_btc') or 0:,.0f}／空 {g('bitfinex_空_btc') or 0:,.0f} BTC")
-    # 【Binance】 is appended last by publish_btc.add_binance (live www rows -> 【Binance】; daily-dump fallback -> 【Binance（截至 …）】).
-    # objective structure section (btc_structure.py via publish_btc.add_structure); omitted on any failure.
-    # 【交易模型】 (fengge_section.py via publish_btc.add_fengge, 2026-10-24); main() moves it into forecast_text.
-    # 【多空比】 (ls_section.py via publish_btc.add_longshort) before 【未平倉量】; sources it could not fetch show 無資料.
-    # Hyperliquid removed 2026-10-20 (Daniel): strip_hl also cleans carried-over AI sentences.
-    return P.add_notes(P.strip_hl(P.add_binance(P.add_fengge(P.add_longshort(P.add_structure(P.EMOJI.sub("", "\n".join(L))[:4900]))))))
+    L += sec("【大戶】", f"・大戶持倉：Gate {pct(g('多空差值_gate_大戶持倉'))}", f"・大戶帳戶：Gate {pct(g('多空差值_gate_大戶帳戶'))}",
+             "・定義：Binance 保證金前 20%；Gate/Bitget 未公開。")
+    L += sec("【未平倉量】", "・" + "｜".join(([f"Binance {busd(g('binance_未平倉_usd'))}"] if g("binance_未平倉_usd") is not None else []) + [f"Gate {busd(g('未平倉_gate_usd'))}"]))
+    if g("資金費率_gate_pct") is not None: L += sec("【資金費率】", f"・Gate 每 8h {pct(g('資金費率_gate_pct'),4)}")
+    return P.add_notes(P.strip_hl(P.add_rvw(P.EMOJI.sub("", "\n".join(L))[:4900])))
 
 
 def build_images(png, stamp):
@@ -209,7 +163,7 @@ def main():
         elif line.strip().endswith(".png"): png = line.strip()
     if not j or not png: log(out.stderr[-3000:]); sys.exit("positioning_grid.py failed")
     log("grid fails:", j.get("fails"), "bootstrap fails:", fails)
-    if fails and any(k in fails for k in (("gate",) if NO_OKX else ("okx", "gate"))): sys.exit(f"core sources failed: {fails} (not publishing)")
+    if "gate" in fails: sys.exit(f"core sources failed: {fails} (not publishing)")
     with open(os.path.join(HERE, "out", "posgrid_now.json"), "w") as fh: json.dump(j, fh, ensure_ascii=False)
 
     mt = re.search(r"(\d{8})_(\d{4,6})", os.path.basename(png))

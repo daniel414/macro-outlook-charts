@@ -101,7 +101,7 @@ def upload_cards(cards, stamp, note=""):
         except Exception as e: print("WARN card upload failed:", c.get("id"), type(e).__name__, e, file=sys.stderr)
     return out
 
-CARD_NAMES = {"card_whale": "Hyperliquid 大戶", "card_sth": "短期持有者成本", "card_flow": "現貨和合約誰在買"}
+CARD_NAMES = {"card_whale": "Hyperliquid 大戶", "card_sth": "短期持有者成本", "card_flow": "合約買賣和未平倉量"}
 CARD_KEYS = {"card_whale": "whale", "card_sth": "sth", "card_flow": "flow"}
 # 點卡片開的網站圖。None 要寫成 JSON null，不能省略欄位，否則 Worker 會套用預設連結（網站沒有現貨與合約買賣圖，#flow 是交易所淨流入，不能用）
 CARD_LINKS = {"card_whale": "https://4dan.app/zh-tw/btc/#hl-whale-btc-net", "card_sth": "https://4dan.app/zh-tw/btc/#sth-cb", "card_flow": None}
