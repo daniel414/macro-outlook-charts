@@ -17,6 +17,7 @@ MR = "/home/box/shared/morning-report/btc.md"
 os.environ["TZ"] = "Asia/Taipei"; time.tzset()
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hl_whale_section import mask_hl_whale_section   # 只用標準函式庫，不連網
+import btc_cards_switch   # 同上
 
 def sh(cmd, timeout=900, cwd=ROOT, env=None):
     e = dict(os.environ); e.update(env or {})
@@ -345,7 +346,9 @@ def publish(job, d, scratch, text):
             if os.path.exists(t): saved[t] = (open(t, "rb").read(), os.stat(t).st_mtime)
     try:
         run_id = uuid.uuid4().hex
-        rc, so, se = sh(cmd, timeout=1200, env={"BTC_PUBLISH_RUN_ID": run_id})
+        # 新卡開關看實際執行的 publish_btc.py 所在目錄（ROOT），不是這支 runner 的目錄；再用環境變數固定給整次執行
+        new_cards = job == "btc" and btc_cards_switch.new_cards_on(ROOT)
+        rc, so, se = sh(cmd, timeout=1200, env={"BTC_PUBLISH_RUN_ID": run_id, **(btc_cards_switch.child_env(new_cards) if job == "btc" else {})})
         # scratch 會在 finally 還原卡片檔，中繼資料要在還原前讀
         cards, card_probs = cards_meta(run_id) if job == "onchain" else (None, [])
     finally:
@@ -359,6 +362,7 @@ def publish(job, d, scratch, text):
         if gone_s: partial = " ".join(filter(None, [partial, "summary_removed=" + ",".join(gone_s)]))
         probs += verify_btc(rd(os.path.join(ROOT, "out/publish/summary_send.txt")), rd(os.path.join(ROOT, "out/publish/forecast_send.txt")), removed_sections(run_id), gone_s)
         if bl and bl not in rd(os.path.join(ROOT, "out/publish/summary_send.txt")): probs.append("盤整突破行沒有出現在發布摘要")
+        if new_cards: probs += btc_cards_switch.verify_file(os.path.join(ROOT, "out/publish"), ROOT, run_id, bool(scratch))
     elif job == "onchain":
         probs = card_probs + verify_onchain(so, cards)
         if not scratch:

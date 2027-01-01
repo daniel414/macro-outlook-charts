@@ -13,8 +13,11 @@ bot publish for 3 hours (same validity window publish_btc.py uses for out/lead_t
   fallback_btc.py --mode dry-run    # build everything into out/fallback/, compare with the repo's current files, no writes
   fallback_btc.py --mode publish    # build and publish (re-checks staleness right before writing)
   --force                           # ignore staleness (testing)
+
+新卡開關（btc_cards_switch.json／BTC_NEW_CARDS，預設關閉）開啟時，卡片產生後先檢查並印 VERIFY btc。不合格：dry-run 以非零結束；
+publish 不上傳任何卡片、不寫 cards／carousel（Worker 退回持倉圖），文字與持倉圖照常發布，最後以非零結束。
 """
-import argparse, base64, json, os, re, sqlite3, subprocess, sys, time, shutil
+import argparse, base64, json, os, re, sqlite3, subprocess, sys, time, shutil, uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -146,6 +149,10 @@ def gh_out(**kv):
             for k, v in kv.items(): fh.write(f"{k}={v}\n")
 
 
+def verify_line(probs):
+    print("VERIFY btc " + ("FAIL " + "；".join(probs) if probs else "OK"), flush=True)
+
+
 def main():
     a = argparse.ArgumentParser(); a.add_argument("--mode", choices=["check", "dry-run", "publish"], default="check"); a.add_argument("--force", action="store_true")
     a = a.parse_args()
@@ -190,6 +197,11 @@ def main():
     print(text)
     # 橫式卡片：失敗時 cards 是 []，其他欄位照常發布。bootstrap 的 Binance 只有約 33 天，算不出 90 天正常範圍，未平倉量改用 Gate（179 天）
     cards = P.make_cards(stamp, OUT, ("--skip-venue", "binance"), whale)
+    made, probs = cards, []
+    if P.NEW_CARDS:   # 上傳前先用本機圖片檢查整組新卡
+        run_id = os.environ.get("BTC_PUBLISH_RUN_ID") or uuid.uuid4().hex
+        trial = {}; P.attach_cards(trial, cards)
+        probs = P.write_cards_verify(made, trial, stamp, True, OUT, run_id)
     if a.mode == "dry-run":
         P.write_cards_dry(cards, OUT)
         with open(os.path.join(OUT, "repo_summary_text.txt"), "w") as fh: fh.write(cur.get("summary_text", ""))
@@ -198,7 +210,11 @@ def main():
         old = cur.get("summary_text", "")
         log("DRY-RUN summary_text vs repo:", "IDENTICAL" if old == text else "DIFF (expected: time/price line + values that moved since the bot's run)")
         log("\n".join(difflib.unified_diff(old.splitlines(), text.splitlines(), "repo", "fallback", lineterm="", n=0)))
+        if P.NEW_CARDS:
+            verify_line(probs)
+            if probs: sys.exit(1)
         return
+    if probs: log("WARN 新卡檢查不合格，這次不上傳卡片：" + "；".join(probs)); cards = []
     # re-check right before writing: the bot may have published while we were building
     cur2 = repo_json("btc/latest.json")
     if cur2.get("date") != cur.get("date") and not a.force: log("bot published meanwhile (", cur2.get("date"), "); abort without writing"); return
@@ -215,8 +231,12 @@ def main():
     P.attach_cards(d, cards)
     P.gh_put("btc/latest.json", json.dumps(d, ensure_ascii=False, indent=1).encode(), "btc latest " + stamp + " (actions fallback)")
     log("PUBLISHED", u1)
+    if P.NEW_CARDS: probs = probs or P.write_cards_verify(made, d, stamp, False, OUT, run_id)
     try: P.prune_one("btc_positioning_"); P.prune_cards(cards)
     except Exception as e: log("prune fail", e)
+    if P.NEW_CARDS:
+        verify_line(probs)
+        if probs: sys.exit(1)
 
 
 if __name__ == "__main__": main()

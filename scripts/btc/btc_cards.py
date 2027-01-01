@@ -12,6 +12,9 @@
 大戶卡例外：資料由呼叫端抓好從 stdin 傳入（與文字段同一份），沒有傳入或檢查不過就不產這張卡，另外兩張照舊。
 stdout 最後一行：CARDS_JSON [{"id","title","subtitle","image"(本機路徑),"order"}, ...]。
 
+新卡開關（btc_cards_switch.py，預設關閉）：開啟時 card_sth 換成鏈上關鍵價位（card_onchain_levels）與牛市支撐帶（card_bull_support），
+畫法在 btc_band_cards.py；大戶卡與合約卡不變。新卡只有「暫無資料」版時描述多一個 "no_data": true，供發布後驗證。
+
 驗收用開關（預設關閉）：BTC_CARDS_BLOCK_BINANCE=1 模擬 Binance 被擋。
 """
 import argparse, json, math, os, sqlite3, sys, time, traceback, urllib.request
@@ -27,9 +30,11 @@ from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator
 
+import btc_cards_switch
 import hl_whale_data
 
 ROOT = Path(__file__).resolve().parent
+NEW_CARDS = btc_cards_switch.new_cards_on(ROOT)
 DB = ROOT / "data" / "positioning2.db"
 # 正式專案在 ROOT/onchain/site_data；GitHub Actions 備援的 repo 裡是 scripts/btc 與 scripts/onchain 並列
 SITE_DIRS = (ROOT / "onchain" / "site_data", ROOT.parent / "onchain" / "site_data")
@@ -730,24 +735,39 @@ def attempt(name, fn, default=None):
         warn(name, e)
         return default
 
-def load_all(now, skip=()):
+def load_all(now, skip=(), with_cost=True):
+    """with_cost=False：不算舊短期持有者成本卡的資料（只有那張卡用到）。"""
     blocked = tuple(skip) + (("binance",) if flag("BTC_CARDS_BLOCK_BINANCE") else ())
-    kr = attempt("現價日線", lambda: kraken_daily(DB), {})
-    chain = attempt("鏈上價格", lambda: load_site("btc-daily.json"), {})
-    price = {**chain, **kr}
-    cost = attempt("短期持有者成本", lambda: load_cost(load_site("bv-sth-realized.json"), chain, kr))
+    price, cost = {}, None
+    if with_cost:
+        kr = attempt("現價日線", lambda: kraken_daily(DB), {})
+        chain = attempt("鏈上價格", lambda: load_site("btc-daily.json"), {})
+        price = {**chain, **kr}
+        cost = attempt("短期持有者成本", lambda: load_cost(load_site("bv-sth-realized.json"), chain, kr))
     perp = attempt("合約", lambda: parse_perp(fetch_gate(now)))
     oi = attempt("未平倉量", lambda: load_oi_long(DB, now, blocked))
     return cost, perp, oi, price
 
+def band_specs():
+    """開啟新卡時取代 card_sth 的兩張卡；資料在畫圖時才讀，失敗就由 build 改畫「暫無資料」版。"""
+    import btc_band_cards as band
+    def bull():
+        if flag("BTC_CARDS_BLOCK_BINANCE"): raise RuntimeError("模擬 Binance 被擋")
+        return band.bull_support_card()
+    return (
+        ("card_onchain_levels", band.SUB_LEVELS, band.onchain_levels_card, lambda: band.blank(band.NAME_LEVELS, band.SUB_LEVELS)),
+        ("card_bull_support", band.SUB_BULL, bull, lambda: band.blank(band.NAME_BULL, band.SUB_BULL)),
+    )
+
 def build(stamp, out_dir, now=None, skip=(), whale=None):
     """產生大戶卡（whale 有可用資料時）與另外兩張卡，回傳描述清單；order 依實際有的卡從 1 起算。單張畫圖出錯就改畫該張的「暫無資料」版；連那樣都失敗才略過該張。"""
     now = now or datetime.now(UTC)
-    cost, perp, oi, price = load_all(now, skip)
+    cost, perp, oi, price = load_all(now, skip, with_cost=not NEW_CARDS)
     specs = (
         ("card_sth", SUB_STH, lambda: draw_sth(cost), lambda: draw_sth(None)),
         ("card_flow", SUB_FLOW, lambda: draw_flow(perp, oi, now), lambda: draw_flow(None, None, now)),
     )
+    if NEW_CARDS: specs = attempt("新卡模組", band_specs, ()) + specs[1:]
     cards = []
     if whale is not None:   # 大戶卡沒有「暫無資料」版：資料或繪圖失敗就不放
         path = Path(out_dir) / f"btc_card_whale_{stamp}.png"
@@ -767,12 +787,19 @@ def build(stamp, out_dir, now=None, skip=(), whale=None):
                 fig, title = fn()[:2]
                 save(fig, path)
                 cards.append({"id": cid, "title": title, "subtitle": subtitle, "image": str(path), "order": order})
+                if NEW_CARDS and fn is blank and cid != "card_flow": cards[-1]["no_data"] = True
                 break
             except Exception as e:
                 plt.close("all")
                 warn(f"{cid} 繪圖", e)
                 traceback.print_exc()
-    print("CARDS_SOURCES", json.dumps({"cost": bool(cost), "perp": bool(perp), "oi": oi["venue"] if oi else None}), file=sys.stderr)
+    if NEW_CARDS:
+        cards.sort(key=lambda c: btc_cards_switch.NEW_IDS.index(c["id"]))
+        for n, c in enumerate(cards, 1):
+            c["order"] = n
+    got = {c["id"]: not c.get("no_data") for c in cards}
+    old = {"onchain_levels": got.get("card_onchain_levels", False), "bull_support": got.get("card_bull_support", False)} if NEW_CARDS else {"cost": bool(cost)}
+    print("CARDS_SOURCES", json.dumps({**old, "perp": bool(perp), "oi": oi["venue"] if oi else None}), file=sys.stderr)
     return cards
 
 def main():
